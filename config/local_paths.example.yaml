@@ -1,0 +1,15 @@
+profiles:
+  tom:
+    sharepoint_root: "C:/path/to/Fire-Emissions-Databases"
+
+db_roots:
+  IS_inventory_db:
+    root: "IS_inventory_db"
+    rel_db: "database/pooled_inventory.sqlite"
+    raw_types: ["vocab", "survey"]
+
+paths:
+  vocab:
+    rel_raw: "config/vocab"
+  survey:
+    rel_raw: "raw/surveys"
