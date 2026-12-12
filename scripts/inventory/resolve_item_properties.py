@@ -18,14 +18,14 @@ from uuid import uuid4
 from scripts.db_lock import acquire_lock, release_lock
 from scripts.ingest_utils import active_source, db_connect, insert_rows
 from scripts.inventory.init_IS_inventory_db import SCHEMA_VERSION
-from scripts.inventory.item_resolution import validate_rules
+from scripts.inventory.item_resolution import validate_rules, invalidate_item_results
 
 
 STAGE = 'item_resolution'
 FRACTION_TOL = 1e-6  # same tolerance as the ingesters
 REQUIRED_TABLES = {
     'sources', 'materials', 'item_dictionary', 'item_components',
-    'fixed_geometry', 'item_resolution', 'item_carbon_stock',
+    'fixed_geometry', 'item_resolution_rules', 'item_carbon_stock',
     'item_components_resolved', 'warning_definitions', 'warnings',
 }
 
@@ -331,7 +331,7 @@ def prepare_item_properties(conn: sqlite3.Connection) -> tuple[list[ItemResult],
     components, rules = defaultdict(list), defaultdict(list)
     for c in sorted(fetch_table_rows(conn, 'item_components'), key=lambda c: c['component_number']):
         components[c['item_name']].append(c)
-    rule_rows = sorted(fetch_table_rows(conn, 'item_resolution'), key=lambda r: r['source_row'])
+    rule_rows = sorted(fetch_table_rows(conn, 'item_resolution_rules'), key=lambda r: r['source_row'])
     definitions = {r['warning_code']: r for r in fetch_table_rows(conn, 'warning_definitions')}
     if not items or not materials:
         raise ValueError('No staged item or material definitions; ingest vocabulary first.')
@@ -428,8 +428,7 @@ def resolve_item_properties(db_path: str | Path, *, apply: bool = False) -> dict
             }
             if apply:
                 # Replace derived outputs atomically. Never alter staged inputs.
-                conn.execute('DELETE FROM item_components_resolved')
-                conn.execute('DELETE FROM item_carbon_stock')
+                invalidate_item_results(conn)
                 insert_rows(conn, 'item_carbon_stock', stocks)
                 insert_rows(conn, 'item_components_resolved', components)
                 insert_rows(conn, 'warning_definitions', new_definitions)

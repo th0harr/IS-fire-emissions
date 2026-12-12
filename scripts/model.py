@@ -7,6 +7,8 @@ Current model types
 -------------------
 * resolve_items:
     Resolve item reference masses, material contributions and carbon stocks.
+* resolve_dwellings:
+    Resolve geometry, inventory quantities and category eligibility.
 
 Examples
 --------
@@ -21,6 +23,7 @@ from pathlib import Path
 
 from scripts.db_lock import DatabaseLockedError
 from scripts.inventory.resolve_item_properties import resolve_item_properties
+from scripts.inventory.resolve_dwelling_properties import resolve_dwelling_properties
 from scripts.path_config import load_local_paths_config, resolve_db_path
 
 
@@ -28,6 +31,7 @@ from scripts.path_config import load_local_paths_config, resolve_db_path
 # under --type. All registered builders currently accept db_path and apply.
 MODELLERS = {
     "resolve_items": resolve_item_properties,
+    "resolve_dwellings": resolve_dwelling_properties,
 }
 
 
@@ -67,8 +71,23 @@ def main(argv: list[str] | None = None) -> int:
         help="Write derived tables. Without this flag, preview without writing.",
     )
 
+    # Optional dwelling inclusion policies; all underlying contributions and
+    # category-specific eligibility flags are retained regardless of these.
+    parser.add_argument("--include_zero_areas", action="store_true",
+                        help="Retain zero/missing-floor-area dwellings in the whole-dwelling output.")
+    parser.add_argument("--include_zero_items", action="store_true",
+                        help="Retain dwellings without positive movable item counts.")
+    parser.add_argument("--include_all", action="store_true",
+                        help="Override all optional dwelling rule-driven exclusions.")
+
     args = parser.parse_args(argv)
     modeller = MODELLERS[args.type]
+    options = {}
+    if args.type == "resolve_dwellings":
+        options = dict(include_zero_areas=args.include_zero_areas,
+                       include_zero_items=args.include_zero_items, include_all=args.include_all)
+    elif args.include_zero_areas or args.include_zero_items or args.include_all:
+        parser.error("Dwelling inclusion flags require --type resolve_dwellings.")
 
     try:
         # Resolve the database handle through the shared local path configuration.
@@ -85,7 +104,7 @@ def main(argv: list[str] | None = None) -> int:
             print("Initialise the database before running the modelling build.")
             return 2
 
-        summary = modeller(resolved.db_path, apply=args.apply)
+        summary = modeller(resolved.db_path, apply=args.apply, **options)
 
     except DatabaseLockedError as exc:
         print("\nERROR:", exc)

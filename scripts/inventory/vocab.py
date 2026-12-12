@@ -132,7 +132,7 @@ def ingest_vocab(con: sqlite3.Connection, workbook: WorkbookInput, path: Path) -
     data = read_vocab(workbook)
     keys = {'literature_sources':'citation_key', 'materials':'material_name', 'item_dictionary':'item_name'}
     new_keys = {table: {row[key] for row in data[table]} for table,key in keys.items()}
-    existing_rules = [dict(row) for row in con.execute('SELECT * FROM item_resolution')]
+    existing_rules = [dict(row) for row in con.execute('SELECT * FROM item_resolution_rules')]
     validate_rules(existing_rules, new_keys['item_dictionary'], new_keys['materials'], key_set(con, 'warning_definitions', 'warning_code'))
     invalidated = invalidate_item_results(con)
     activate_source(con, workbook.source_id, SOURCE_TYPE, path, 'IS item and material vocabulary')
@@ -147,7 +147,9 @@ def ingest_vocab(con: sqlite3.Connection, workbook: WorkbookInput, path: Path) -
         deleted += con.execute(f'DELETE FROM {table}').rowcount
     # Delete obsolete items before obsolete materials. A referenced item cannot
     # be silently removed from the survey or resolution rules.
-    for table in ('item_dictionary','materials','literature_sources'):
+    # Literature is a shared reference catalogue; do not delete citations absent
+    # from this workbook (dwelling rules may still reference them).
+    for table in ('item_dictionary','materials'):
         key = keys[table]
         for obsolete in sorted(old_keys[table] - new_keys[table]):
             try:

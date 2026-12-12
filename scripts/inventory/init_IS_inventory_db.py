@@ -3,12 +3,9 @@
 Run from the project root:
     python -m scripts.inventory.init_IS_inventory_db --profile tom --db IS_inventory_db
 
-An empty v1 database is upgraded to v5. Existing v2/v3/v4 databases are
-migrated transactionally: v2 renames materials.source to composition_source;
-v3 removes duplicated input split fields from item_components_resolved;
-v4 removes five derived survey fields and adds tyres_on_roof.
-All rows and remaining values are preserved. Any existing survey rows must
-be refreshed from the updated workbook to populate the new tyre observation.
+An empty v1 database is upgraded to v7. Recognised v2-v6 databases
+are migrated transactionally, preserving existing rows and retained fields.
+Schema v7 adds inferred partition bounds and empirical inventory/geometry distributions.
 Populated v1 databases require a separate migration and are not modified.
 """
 from __future__ import annotations
@@ -20,11 +17,11 @@ from pathlib import Path
 from scripts.db_lock import acquire_lock, release_lock
 from scripts.path_config import load_local_paths_config, resolve_db_path
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 7
 
 # Database schema (edit table definitions here).
 SCHEMA_SQL = r"""
--- IS inventory input and item-resolution schema, version 5
+-- IS inventory input and item-resolution schema, version 7
 -- No inventory observations or model outputs are populated by initialisation.
 
 -- Source workbooks and their ingestion history
@@ -43,7 +40,7 @@ CREATE TABLE sources (
 );
 CREATE INDEX idx_sources_data_source_type ON sources(data_source_type);
 CREATE UNIQUE INDEX idx_active_canonical_source ON sources(data_source_type)
-    WHERE is_active = 1 AND data_source_type IN ('vocab', 'survey', 'resolution');
+    WHERE is_active = 1 AND data_source_type IN ('vocab', 'survey', 'resolution', 'dwelling_resolution');
 
 CREATE TABLE ingest_log (
     ingest_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -190,8 +187,10 @@ CREATE TABLE geometry_parameters (
     parameter_name TEXT PRIMARY KEY NOT NULL,
     value REAL NOT NULL,
     unit TEXT,
-    source TEXT,
-    notes TEXT
+    citation TEXT,
+    notes TEXT,
+    source_id TEXT REFERENCES sources(source_id),
+    source_row INTEGER CHECK (source_row >= 2)
 );
 
 CREATE TABLE assumed_inventory (
@@ -236,7 +235,7 @@ CREATE INDEX idx_warnings_code ON warnings(warning_code);
 -- Resolution rules, ingested separately from the unmodified item definitions.
 -- The proxy_name target depends on proxy_type and is validated during ingestion.
 -- Volume and item splits are reserved for later resolver implementation.
-CREATE TABLE item_resolution (
+CREATE TABLE item_resolution_rules (
     resolution_id INTEGER PRIMARY KEY,
     item_name TEXT NOT NULL REFERENCES item_dictionary(item_name) ON UPDATE CASCADE ON DELETE CASCADE,
     proxy_type TEXT NOT NULL CHECK (proxy_type IN ('item', 'material')),
@@ -309,10 +308,220 @@ CREATE TABLE item_components_resolved (
     FOREIGN KEY (item_name, input_component_number)
         REFERENCES item_components(item_name, component_number) ON UPDATE CASCADE,
     FOREIGN KEY (item_name, resolution_id)
-        REFERENCES item_resolution(item_name, resolution_id) ON UPDATE CASCADE,
+        REFERENCES item_resolution_rules(item_name, resolution_id) ON UPDATE CASCADE,
     CHECK (input_component_number IS NULL OR resolution_id IS NULL)
 );
 """
+
+# New v6 tables, also used by the v5-to-v6 migration.
+DWELLING_SCHEMA_SQL = r"""
+-- Dwelling rules are staged from IS_dwelling_resolutions.xlsx. The three
+-- worksheets share common fields and keep their specific inputs in child tables.
+CREATE TABLE dwelling_resolution_rules (
+    rule_id TEXT PRIMARY KEY NOT NULL,
+    rule_category TEXT NOT NULL CHECK (rule_category IN ('geometry', 'inventory', 'fuel')),
+    data_issue TEXT,
+    resolution_method TEXT NOT NULL,
+    warning_code TEXT REFERENCES warning_definitions(warning_code),
+    exclude_from_model_default INTEGER NOT NULL DEFAULT 0 CHECK (exclude_from_model_default IN (0, 1)),
+    exclusion_scope TEXT CHECK (exclusion_scope IN ('dwelling', 'item')),
+    exclude_from_category_statistics INTEGER NOT NULL DEFAULT 0 CHECK (exclude_from_category_statistics IN (0, 1)),
+    item_category TEXT NOT NULL CHECK (item_category IN ('item_fixed', 'item_movable', 'item_fuel')),
+    citation TEXT,
+    notes TEXT,
+    source_id TEXT NOT NULL REFERENCES sources(source_id),
+    source_row INTEGER NOT NULL CHECK (source_row >= 2),
+    UNIQUE (source_id, rule_category, source_row),
+    CHECK (exclude_from_model_default = 0 OR exclusion_scope IS NOT NULL)
+);
+CREATE TABLE dwelling_geometry_rules (
+    rule_id TEXT PRIMARY KEY NOT NULL REFERENCES dwelling_resolution_rules(rule_id) ON UPDATE CASCADE ON DELETE CASCADE,
+    survey_field TEXT NOT NULL
+);
+CREATE TABLE dwelling_inventory_rules (
+    rule_id TEXT PRIMARY KEY NOT NULL REFERENCES dwelling_resolution_rules(rule_id) ON UPDATE CASCADE ON DELETE CASCADE,
+    survey_field TEXT NOT NULL,
+    proxy_item_name TEXT REFERENCES item_dictionary(item_name) ON UPDATE CASCADE
+);
+CREATE TABLE dwelling_fuel_rules (
+    rule_id TEXT PRIMARY KEY NOT NULL REFERENCES dwelling_resolution_rules(rule_id) ON UPDATE CASCADE ON DELETE CASCADE,
+    survey_field TEXT NOT NULL,
+    parameter_or_mapping TEXT
+);
+CREATE TABLE energy_source_mapping (
+    energy_source TEXT PRIMARY KEY NOT NULL,
+    item_name TEXT REFERENCES item_dictionary(item_name) ON UPDATE CASCADE,
+    mapping_status TEXT NOT NULL CHECK (mapping_status IN ('mapped', 'no_stored_fuel', 'unresolved')),
+    warning_code TEXT REFERENCES warning_definitions(warning_code),
+    notes TEXT,
+    citation TEXT,
+    source_id TEXT NOT NULL REFERENCES sources(source_id),
+    source_row INTEGER NOT NULL CHECK (source_row >= 2),
+    UNIQUE (source_id, source_row),
+    CHECK ((mapping_status = 'mapped' AND item_name IS NOT NULL) OR
+           (mapping_status <> 'mapped' AND item_name IS NULL))
+);
+
+-- Current resolved snapshot: retain all dwellings, even if excluded from a
+-- particular model output. Eligibility is independent for each category.
+CREATE TABLE dwelling_resolved (
+    dwelling_id INTEGER PRIMARY KEY REFERENCES dwelling_observations(dwelling_id) ON DELETE CASCADE,
+    case_id TEXT NOT NULL UNIQUE,
+    settlement_code TEXT NOT NULL REFERENCES settlements(settlement_code) ON UPDATE CASCADE,
+    area_floor_m2 REAL CHECK (area_floor_m2 >= 0),
+    wall_ext_area_m2 REAL CHECK (wall_ext_area_m2 >= 0),
+    wall_int_area_m2 REAL CHECK (wall_int_area_m2 >= 0),
+    roof_area_m2 REAL CHECK (roof_area_m2 >= 0),
+    wall_int_wooden_frame INTEGER CHECK (wall_int_wooden_frame IN (0, 1)),
+    tyres_on_roof INTEGER CHECK (tyres_on_roof IN (0, 1)),
+    eligible_fixed INTEGER NOT NULL CHECK (eligible_fixed IN (0, 1)),
+    eligible_movable INTEGER NOT NULL CHECK (eligible_movable IN (0, 1)),
+    eligible_fuel INTEGER NOT NULL CHECK (eligible_fuel IN (0, 1)),
+    omit_from_model_default INTEGER NOT NULL DEFAULT 0 CHECK (omit_from_model_default IN (0, 1)),
+    omit_from_model INTEGER NOT NULL DEFAULT 0 CHECK (omit_from_model IN (0, 1)),
+    warning_codes TEXT,
+    resolution_source_id TEXT NOT NULL REFERENCES sources(source_id),
+    run_id TEXT NOT NULL
+);
+CREATE INDEX idx_dwelling_resolved_settlement ON dwelling_resolved(settlement_code);
+
+-- Normalised quantities with a single authoritative resolved value. NULL item
+-- or quantity permits an unquantifiable contribution to remain auditable.
+CREATE TABLE dwelling_inventory_resolved (
+    inventory_id INTEGER PRIMARY KEY,
+    dwelling_id INTEGER NOT NULL REFERENCES dwelling_resolved(dwelling_id) ON DELETE CASCADE,
+    item_name TEXT REFERENCES item_dictionary(item_name) ON UPDATE CASCADE,
+    item_category TEXT NOT NULL CHECK (item_category IN ('item_fixed', 'item_movable', 'item_fuel')),
+    inventory_role TEXT NOT NULL,
+    quantity REAL CHECK (quantity >= 0),
+    reference_unit TEXT CHECK (reference_unit IN ('item', 'm2', 'm', 'L', 'kg')),
+    energy_uses TEXT,
+    resolution_method TEXT NOT NULL,
+    rule_id TEXT REFERENCES dwelling_resolution_rules(rule_id) ON UPDATE CASCADE,
+    resolution_notes TEXT,
+    warning_codes TEXT,
+    omit_from_model_default INTEGER NOT NULL DEFAULT 0 CHECK (omit_from_model_default IN (0, 1)),
+    omit_from_model INTEGER NOT NULL DEFAULT 0 CHECK (omit_from_model IN (0, 1)),
+    UNIQUE (inventory_id, dwelling_id),
+    CHECK (item_name IS NULL OR reference_unit IS NOT NULL)
+);
+CREATE INDEX idx_dwelling_inventory_dwelling ON dwelling_inventory_resolved(dwelling_id);
+CREATE INDEX idx_dwelling_inventory_category_item ON dwelling_inventory_resolved(item_category, item_name);
+
+-- Every triggered rule is recorded, not only the principal rule on an item.
+-- A NULL inventory_id represents an assignment at dwelling level. The composite
+-- FK prevents an assignment from linking to another dwelling's inventory row.
+CREATE TABLE dwelling_rule_assignments (
+    application_id INTEGER PRIMARY KEY,
+    dwelling_id INTEGER NOT NULL REFERENCES dwelling_resolved(dwelling_id) ON DELETE CASCADE,
+    inventory_id INTEGER,
+    rule_id TEXT NOT NULL REFERENCES dwelling_resolution_rules(rule_id) ON UPDATE CASCADE,
+    resolution_notes TEXT,
+    FOREIGN KEY (inventory_id, dwelling_id)
+        REFERENCES dwelling_inventory_resolved(inventory_id, dwelling_id) ON DELETE CASCADE
+);
+CREATE INDEX idx_dwelling_rule_assignments_dwelling ON dwelling_rule_assignments(dwelling_id);
+CREATE INDEX idx_dwelling_rule_assignments_rule ON dwelling_rule_assignments(rule_id);
+"""
+SCHEMA_SQL += DWELLING_SCHEMA_SQL
+
+# Statistical schema added in v7; also used for the v6 migration.
+STATISTICAL_SCHEMA_SQL = r"""
+-- Inferred partition count bounds. Both NULL until the dwelling resolver has
+-- inferred them from the original geometry. The pair (3, 4) is one outcome.
+ALTER TABLE dwelling_resolved ADD COLUMN partition_count_min INTEGER
+    CHECK (partition_count_min IN (0, 1, 2, 3, 5, 6));
+ALTER TABLE dwelling_resolved ADD COLUMN partition_count_max INTEGER
+    CHECK ((partition_count_min IS NULL AND partition_count_max IS NULL) OR
+           (partition_count_min IS NOT NULL AND partition_count_max IS NOT NULL AND
+            ((partition_count_min = 3 AND partition_count_max = 4) OR
+             (partition_count_min <> 3 AND partition_count_max = partition_count_min))));
+
+-- NULL settlement_code identifies the pooled survey population. Separate
+-- unique indexes enforce the pooled keys (SQLite otherwise allows duplicate
+-- NULLs in composite unique keys). Never insert a fictitious settlement.
+CREATE TABLE item_quantity_pmf (
+    settlement_code TEXT REFERENCES settlements(settlement_code) ON UPDATE CASCADE,
+    item_category TEXT NOT NULL CHECK (item_category IN ('item_fixed', 'item_movable', 'item_fuel')),
+    item_name TEXT NOT NULL REFERENCES item_dictionary(item_name) ON UPDATE CASCADE ON DELETE CASCADE,
+    reference_unit TEXT NOT NULL CHECK (reference_unit IN ('item', 'm2', 'm', 'L', 'kg')),
+    quantity_value REAL NOT NULL CHECK (quantity_value >= 0),
+    item_frequency INTEGER NOT NULL CHECK (item_frequency > 0),
+    item_probability REAL NOT NULL CHECK (item_probability BETWEEN 0 AND 1),
+    n_observations INTEGER NOT NULL CHECK (n_observations >= item_frequency),
+    UNIQUE (settlement_code, item_category, item_name, quantity_value)
+);
+CREATE UNIQUE INDEX idx_item_pmf_pooled ON item_quantity_pmf(item_category, item_name, quantity_value)
+    WHERE settlement_code IS NULL;
+
+CREATE TABLE item_quantity_summary (
+    settlement_code TEXT REFERENCES settlements(settlement_code) ON UPDATE CASCADE,
+    item_category TEXT NOT NULL CHECK (item_category IN ('item_fixed', 'item_movable', 'item_fuel')),
+    item_name TEXT NOT NULL REFERENCES item_dictionary(item_name) ON UPDATE CASCADE ON DELETE CASCADE,
+    reference_unit TEXT NOT NULL CHECK (reference_unit IN ('item', 'm2', 'm', 'L', 'kg')),
+    n_observations INTEGER NOT NULL CHECK (n_observations >= 0),
+    n_present INTEGER NOT NULL CHECK (n_present BETWEEN 0 AND n_observations),
+    occurrence_probability REAL CHECK (occurrence_probability BETWEEN 0 AND 1),
+    quantity_mean REAL CHECK (quantity_mean >= 0),
+    quantity_mean_if_present REAL CHECK (quantity_mean_if_present > 0),
+    quantity_mode REAL CHECK (quantity_mode >= 0),
+    quantity_mode_if_present REAL CHECK (quantity_mode_if_present > 0),
+    quantity_q25 REAL CHECK (quantity_q25 >= 0),
+    quantity_median REAL CHECK (quantity_median >= 0),
+    quantity_q75 REAL CHECK (quantity_q75 >= 0),
+    quantity_max REAL CHECK (quantity_max >= 0),
+    UNIQUE (settlement_code, item_category, item_name)
+);
+CREATE UNIQUE INDEX idx_item_summary_pooled ON item_quantity_summary(item_category, item_name)
+    WHERE settlement_code IS NULL;
+
+-- Exact observations use equal bounds. Partition range (3,4) is an atomic
+-- outcome, not two observations or a fractional partition count.
+CREATE TABLE dwelling_geometry_pmf (
+    settlement_code TEXT REFERENCES settlements(settlement_code) ON UPDATE CASCADE,
+    geometry_parameter TEXT NOT NULL CHECK (geometry_parameter IN ('area_floor_m2', 'wall_ext_area_m2', 'wall_int_area_m2', 'partition_count')),
+    reference_unit TEXT NOT NULL CHECK (reference_unit IN ('m2', 'count')),
+    value_min REAL NOT NULL CHECK (value_min >= 0),
+    value_max REAL NOT NULL CHECK (value_max >= value_min),
+    frequency INTEGER NOT NULL CHECK (frequency > 0),
+    probability REAL NOT NULL CHECK (probability BETWEEN 0 AND 1),
+    n_observations INTEGER NOT NULL CHECK (n_observations >= frequency),
+    UNIQUE (settlement_code, geometry_parameter, value_min, value_max),
+    CHECK ((geometry_parameter = 'partition_count' AND reference_unit = 'count' AND
+            ((value_min = 3 AND value_max = 4) OR
+             (value_min IN (0, 1, 2, 5, 6) AND value_min = value_max))) OR
+           (geometry_parameter <> 'partition_count' AND reference_unit = 'm2' AND value_min = value_max))
+);
+CREATE UNIQUE INDEX idx_geometry_pmf_pooled ON dwelling_geometry_pmf(geometry_parameter, value_min, value_max)
+    WHERE settlement_code IS NULL;
+
+-- For geometry measured exactly, lower and upper summary bounds coincide.
+-- For partitions, retain bounds rather than invent a split of the 3/4 group.
+CREATE TABLE dwelling_geometry_summary (
+    settlement_code TEXT REFERENCES settlements(settlement_code) ON UPDATE CASCADE,
+    geometry_parameter TEXT NOT NULL CHECK (geometry_parameter IN ('area_floor_m2', 'wall_ext_area_m2', 'wall_int_area_m2', 'partition_count')),
+    reference_unit TEXT NOT NULL CHECK (reference_unit IN ('m2', 'count')),
+    n_observations INTEGER NOT NULL CHECK (n_observations >= 0),
+    value_mean_min REAL CHECK (value_mean_min >= 0),
+    value_mean_max REAL CHECK (value_mean_max >= value_mean_min),
+    value_mode_min REAL CHECK (value_mode_min >= 0),
+    value_mode_max REAL CHECK (value_mode_max >= value_mode_min),
+    value_q25_min REAL CHECK (value_q25_min >= 0),
+    value_q25_max REAL CHECK (value_q25_max >= value_q25_min),
+    value_median_min REAL CHECK (value_median_min >= 0),
+    value_median_max REAL CHECK (value_median_max >= value_median_min),
+    value_q75_min REAL CHECK (value_q75_min >= 0),
+    value_q75_max REAL CHECK (value_q75_max >= value_q75_min),
+    value_max_min REAL CHECK (value_max_min >= 0),
+    value_max_max REAL CHECK (value_max_max >= value_max_min),
+    UNIQUE (settlement_code, geometry_parameter),
+    CHECK ((geometry_parameter = 'partition_count' AND reference_unit = 'count') OR
+           (geometry_parameter <> 'partition_count' AND reference_unit = 'm2'))
+);
+CREATE UNIQUE INDEX idx_geometry_summary_pooled ON dwelling_geometry_summary(geometry_parameter)
+    WHERE settlement_code IS NULL;
+"""
+SCHEMA_SQL += STATISTICAL_SCHEMA_SQL
 
 # Reverse dependency order, used only to rebuild a verified empty v1 database.
 V1_DROP_ORDER = (
@@ -321,8 +530,18 @@ V1_DROP_ORDER = (
     "fixed_geometry", "item_components", "item_dictionary", "materials",
     "literature_sources", "ingest_log", "sources",
 )
-EXPECTED_TABLES = set(V1_DROP_ORDER) | {
+V2_TO_V5_TABLES = set(V1_DROP_ORDER) | {
     "item_resolution", "item_carbon_stock", "item_components_resolved",
+}
+V6_TABLES = (V2_TO_V5_TABLES - {"item_resolution"}) | {
+    "item_resolution_rules", "dwelling_resolution_rules", "dwelling_geometry_rules",
+    "dwelling_inventory_rules", "dwelling_fuel_rules", "energy_source_mapping",
+    "dwelling_resolved", "dwelling_inventory_resolved", "dwelling_rule_assignments",
+}
+
+EXPECTED_TABLES = V6_TABLES | {
+    "item_quantity_pmf", "item_quantity_summary",
+    "dwelling_geometry_pmf", "dwelling_geometry_summary",
 }
 
 
@@ -341,8 +560,40 @@ def execute_schema(con: sqlite3.Connection, schema_sql: str) -> None:
         raise ValueError("Incomplete SQL statement at end of SCHEMA_SQL")
 
 
+def migrate_to_v6(con: sqlite3.Connection, version: int) -> None:
+    """Apply only outstanding migrations, inside the caller's transaction."""
+    if sqlite3.sqlite_version_info < (3, 35, 0):
+        raise RuntimeError("Schema migrations require SQLite 3.35 or newer.")
+    if version == 2:
+        con.execute("ALTER TABLE materials RENAME COLUMN source TO composition_source")
+    if version <= 3:
+        con.execute("ALTER TABLE item_components_resolved DROP COLUMN split_basis")
+        con.execute("ALTER TABLE item_components_resolved DROP COLUMN split_fraction")
+    if version <= 4:
+        for field in ("wall_int_frame_item_name", "cooking_fuel_item_name",
+                      "heating_fuel_item_name", "lighting_fuel_item_name", "other_fuel_item_name"):
+            con.execute(f"ALTER TABLE dwelling_observations DROP COLUMN {field}")
+        con.execute("ALTER TABLE dwelling_observations ADD COLUMN tyres_on_roof TEXT CHECK (tyres_on_roof IN ('yes', 'no'))")
+    # SQLite updates referencing foreign keys on table rename.
+    con.execute("ALTER TABLE item_resolution RENAME TO item_resolution_rules")
+    con.execute("ALTER TABLE geometry_parameters RENAME COLUMN source TO citation")
+    con.execute("ALTER TABLE geometry_parameters ADD COLUMN source_id TEXT REFERENCES sources(source_id)")
+    con.execute("ALTER TABLE geometry_parameters ADD COLUMN source_row INTEGER CHECK (source_row >= 2)")
+    con.execute("DROP INDEX idx_active_canonical_source")
+    con.execute("""CREATE UNIQUE INDEX idx_active_canonical_source ON sources(data_source_type)
+        WHERE is_active = 1 AND data_source_type IN ('vocab', 'survey', 'resolution', 'dwelling_resolution')""")
+    execute_schema(con, DWELLING_SCHEMA_SQL)
+
+
+def migrate_to_v7(con: sqlite3.Connection, version: int) -> None:
+    """Preserve the v6 snapshot; new partition fields and PMFs start empty."""
+    if version < 6:
+        migrate_to_v6(con, version)
+    execute_schema(con, STATISTICAL_SCHEMA_SQL)
+
+
 def init_database(sqlite_path: str | Path) -> None:
-    """Create v5 or migrate a recognised database; never erase populated data."""
+    """Create v7 or migrate a recognised database; never erase populated data."""
     db_path = Path(sqlite_path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     lock_file = acquire_lock(db_path, purpose="Initialise IS inventory database")
@@ -366,53 +617,20 @@ def init_database(sqlite_path: str | Path) -> None:
                     print("No changes made.")
                     return
 
-                # Apply any outstanding migrations in one transaction.
-                # Keep all rows and provenance intact; remove only the
-                # redundant input fields agreed for each schema revision.
-                if version in (2, 3, 4) and tables == EXPECTED_TABLES:
-                    if sqlite3.sqlite_version_info < (3, 35, 0):
-                        raise RuntimeError("The v5 migration requires SQLite 3.35 or newer; no changes made.")
-                    if version == 2:
-                        columns = {row[1] for row in con.execute("PRAGMA table_info(materials)")}
-                        if "source" not in columns or "composition_source" in columns:
-                            raise RuntimeError("Unexpected v2 materials columns; no changes made.")
-                        con.execute("ALTER TABLE materials RENAME COLUMN source TO composition_source")
-                    if version <= 3:
-                        # v3 -> v4: original split fields remain in the input tables.
-                        columns = {row[1] for row in con.execute(
-                            "PRAGMA table_info(item_components_resolved)")}
-                        if not {"split_basis", "split_fraction", "mass_fraction"} <= columns:
-                            raise RuntimeError("Unexpected resolved component columns; no changes made.")
-                        con.execute("ALTER TABLE item_components_resolved DROP COLUMN split_basis")
-                        con.execute("ALTER TABLE item_components_resolved DROP COLUMN split_fraction")
-                    # v4 -> v5: keep the wide survey staging table, removing
-                    # derived mappings and restoring the observed tyre flag.
-                    derived_fields = (
-                        "wall_int_frame_item_name", "cooking_fuel_item_name",
-                        "heating_fuel_item_name", "lighting_fuel_item_name",
-                        "other_fuel_item_name",
-                    )
-                    columns = {row[1] for row in con.execute(
-                        "PRAGMA table_info(dwelling_observations)")}
-                    if not set(derived_fields) <= columns or "tyres_on_roof" in columns:
-                        raise RuntimeError("Unexpected dwelling survey columns; no changes made.")
-                    for field in derived_fields:
-                        con.execute(f'ALTER TABLE dwelling_observations DROP COLUMN "{field}"')
-                    con.execute("""
-                        ALTER TABLE dwelling_observations ADD COLUMN tyres_on_roof TEXT
-                        CHECK (tyres_on_roof IN ('yes', 'no'))
-                    """)
-                    survey_rows_exist = con.execute(
-                        "SELECT 1 FROM dwelling_observations LIMIT 1"
-                    ).fetchone() is not None
+                if ((version in (2, 3, 4, 5) and tables == V2_TO_V5_TABLES)
+                        or (version == 6 and tables == V6_TABLES)):
+                    migrate_to_v7(con, version)
+                    actual_tables = {row[0] for row in con.execute("""
+                        SELECT name FROM sqlite_master WHERE type='table'
+                        AND name NOT LIKE 'sqlite_%'
+                    """)}
+                    if actual_tables != EXPECTED_TABLES:
+                        raise RuntimeError("Migration did not produce the expected v7 table set.")
                     if con.execute("PRAGMA foreign_key_check").fetchone() is not None:
                         raise RuntimeError("Foreign key check failed during migration.")
                     con.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                     con.commit()
                     print(f"Migrated IS inventory database from v{version} to v{SCHEMA_VERSION}: {db_path}")
-                    if survey_rows_exist:
-                        print("Existing survey rows retained; reingest the updated dwelling_survey.xlsx "
-                              "to populate tyres_on_roof and refresh tyre quantities.")
                     return
 
                 # Only the known v1 table set, without custom views/triggers,
@@ -440,16 +658,16 @@ def init_database(sqlite_path: str | Path) -> None:
                 AND name NOT LIKE 'sqlite_%'
             """)}
             if actual_tables != EXPECTED_TABLES:
-                raise RuntimeError("Embedded SCHEMA_SQL does not match the expected v5 table set.")
+                raise RuntimeError("Embedded SCHEMA_SQL does not match the expected v7 table set.")
             if con.execute("PRAGMA foreign_key_check;").fetchone() is not None:
                 raise RuntimeError("Foreign key check failed during initialisation.")
             con.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
             con.commit()
             if upgrading:
-                print(f"Upgraded blank IS inventory database from v1 to v5: {db_path}")
+                print(f"Upgraded blank IS inventory database from v1 to v7: {db_path}")
             else:
                 print(f"Initialised blank IS inventory database: {db_path}")
-            print(f"Created {len(EXPECTED_TABLES)} empty input and item-resolution tables (schema v{SCHEMA_VERSION}).")
+            print(f"Created {len(EXPECTED_TABLES)} empty input, resolution and statistical tables (schema v{SCHEMA_VERSION}).")
         except Exception:
             con.rollback()
             raise

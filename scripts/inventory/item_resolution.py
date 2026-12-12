@@ -21,7 +21,10 @@ SOURCE_TYPE = 'resolution'
 
 def invalidate_item_results(con: sqlite3.Connection) -> int:
     """Delete dependent calculations before replacing their input references."""
-    n = con.execute('DELETE FROM item_components_resolved').rowcount
+    n = sum(con.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0]
+            for table in ('dwelling_resolved', 'dwelling_inventory_resolved', 'dwelling_rule_assignments'))
+    con.execute('DELETE FROM dwelling_resolved')
+    n += con.execute('DELETE FROM item_components_resolved').rowcount
     return n + con.execute('DELETE FROM item_carbon_stock').rowcount
 
 
@@ -94,9 +97,9 @@ def ingest_item_resolution(con: sqlite3.Connection, workbook: WorkbookInput, pat
     validate_rules(rows, key_set(con, 'item_dictionary', 'item_name'), key_set(con, 'materials', 'material_name'),
                    key_set(con, 'warning_definitions', 'warning_code'))
     invalidated = invalidate_item_results(con)
-    deleted = con.execute('DELETE FROM item_resolution').rowcount
+    deleted = con.execute('DELETE FROM item_resolution_rules').rowcount
     activate_source(con, workbook.source_id, SOURCE_TYPE, path, 'Inventory item resolution rules')
-    insert_rows(con, 'item_resolution', rows)
+    insert_rows(con, 'item_resolution_rules', rows)
     record_ingest_run(con, IngestLogEntry(
         source_id=workbook.source_id, data_source_type=SOURCE_TYPE,
         action='ingest', status='success',
@@ -105,7 +108,7 @@ def ingest_item_resolution(con: sqlite3.Connection, workbook: WorkbookInput, pat
         rows_inserted=len(rows), rows_deleted=deleted + invalidated,
     ))
     reserved = sum(r['split_basis'] in ('volume', 'item') for r in rows)
-    summary = {'item_resolution': len(rows), 'items_with_rules': len({r['item_name'] for r in rows}),
+    summary = {'item_resolution_rules': len(rows), 'items_with_rules': len({r['item_name'] for r in rows}),
                'rows_deleted': deleted, 'derived_rows_invalidated': invalidated,
                'reserved_basis_rules': reserved}
     if reserved:
