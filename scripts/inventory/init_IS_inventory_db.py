@@ -3,10 +3,12 @@
 Run from the project root:
     python -m scripts.inventory.init_IS_inventory_db --profile tom --db IS_inventory_db
 
-An empty v1 database is upgraded to v4. Existing v2/v3 databases are
+An empty v1 database is upgraded to v5. Existing v2/v3/v4 databases are
 migrated transactionally: v2 renames materials.source to composition_source;
-v3 removes duplicated input split fields from item_components_resolved.
-All rows and remaining values are preserved during v2/v3 upgrades.
+v3 removes duplicated input split fields from item_components_resolved;
+v4 removes five derived survey fields and adds tyres_on_roof.
+All rows and remaining values are preserved. Any existing survey rows must
+be refreshed from the updated workbook to populate the new tyre observation.
 Populated v1 databases require a separate migration and are not modified.
 """
 from __future__ import annotations
@@ -18,11 +20,11 @@ from pathlib import Path
 from scripts.db_lock import acquire_lock, release_lock
 from scripts.path_config import load_local_paths_config, resolve_db_path
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 # Database schema (edit table definitions here).
 SCHEMA_SQL = r"""
--- IS inventory input and item-resolution schema, version 4
+-- IS inventory input and item-resolution schema, version 5
 -- No inventory observations or model outputs are populated by initialisation.
 
 -- Source workbooks and their ingestion history
@@ -120,7 +122,7 @@ CREATE TABLE fixed_geometry (
     notes TEXT
 );
 
--- Survey inputs: preserve all 48 workbook columns plus internal provenance.
+-- Survey inputs: preserve all 44 workbook columns plus internal provenance.
 CREATE TABLE settlements (
     settlement_code TEXT PRIMARY KEY NOT NULL,
     settlement_name TEXT NOT NULL,
@@ -141,7 +143,6 @@ CREATE TABLE dwelling_observations (
     wall_ext_frame_item_name TEXT REFERENCES item_dictionary(item_name) ON UPDATE CASCADE,
     wall_int_cladding_item_name TEXT REFERENCES item_dictionary(item_name) ON UPDATE CASCADE,
     wall_int_wooden_frame TEXT,
-    wall_int_frame_item_name TEXT REFERENCES item_dictionary(item_name) ON UPDATE CASCADE,
     floor_covering_item_name TEXT REFERENCES item_dictionary(item_name) ON UPDATE CASCADE,
     roof_covering_item_name TEXT REFERENCES item_dictionary(item_name) ON UPDATE CASCADE,
     roof_frame_item_name TEXT REFERENCES item_dictionary(item_name) ON UPDATE CASCADE,
@@ -168,18 +169,15 @@ CREATE TABLE dwelling_observations (
     tv_computer_count INTEGER CHECK (tv_computer_count >= 0),
     other_electrical_count INTEGER CHECK (other_electrical_count >= 0),
     cooking_energy_source TEXT,
-    cooking_fuel_item_name TEXT REFERENCES item_dictionary(item_name) ON UPDATE CASCADE,
     cooking_fuel_quantity REAL CHECK (cooking_fuel_quantity >= 0),
     heating_energy_source TEXT,
-    heating_fuel_item_name TEXT REFERENCES item_dictionary(item_name) ON UPDATE CASCADE,
     heating_fuel_quantity REAL CHECK (heating_fuel_quantity >= 0),
     lighting_energy_source TEXT,
-    lighting_fuel_item_name TEXT REFERENCES item_dictionary(item_name) ON UPDATE CASCADE,
     lighting_fuel_quantity REAL CHECK (lighting_fuel_quantity >= 0),
     other_energy_source TEXT,
-    other_fuel_item_name TEXT REFERENCES item_dictionary(item_name) ON UPDATE CASCADE,
     other_fuel_quantity REAL CHECK (other_fuel_quantity >= 0),
     warning_codes TEXT,
+    tyres_on_roof TEXT CHECK (tyres_on_roof IN ('yes', 'no')),
     UNIQUE (source_id, source_row),
     FOREIGN KEY (settlement_code, settlement_name)
         REFERENCES settlements(settlement_code, settlement_name) ON UPDATE CASCADE
@@ -344,7 +342,7 @@ def execute_schema(con: sqlite3.Connection, schema_sql: str) -> None:
 
 
 def init_database(sqlite_path: str | Path) -> None:
-    """Create v4 or migrate a recognised database; never erase populated data."""
+    """Create v5 or migrate a recognised database; never erase populated data."""
     db_path = Path(sqlite_path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     lock_file = acquire_lock(db_path, purpose="Initialise IS inventory database")
@@ -368,31 +366,53 @@ def init_database(sqlite_path: str | Path) -> None:
                     print("No changes made.")
                     return
 
-                # Apply the v2 -> v3 and v3 -> v4 changes in sequence,
-                # in one transaction. Keep all rows and provenance intact.
-                if version in (2, 3) and tables == EXPECTED_TABLES:
+                # Apply any outstanding migrations in one transaction.
+                # Keep all rows and provenance intact; remove only the
+                # redundant input fields agreed for each schema revision.
+                if version in (2, 3, 4) and tables == EXPECTED_TABLES:
+                    if sqlite3.sqlite_version_info < (3, 35, 0):
+                        raise RuntimeError("The v5 migration requires SQLite 3.35 or newer; no changes made.")
                     if version == 2:
                         columns = {row[1] for row in con.execute("PRAGMA table_info(materials)")}
                         if "source" not in columns or "composition_source" in columns:
                             raise RuntimeError("Unexpected v2 materials columns; no changes made.")
                         con.execute("ALTER TABLE materials RENAME COLUMN source TO composition_source")
-                    # v3 -> v4: the original splits remain in the input tables.
-                    # SQLite >= 3.35 supports DROP COLUMN while retaining rows,
-                    # constraints and foreign keys. A failed ALTER rolls back
-                    # both changes, including the v2 rename if applicable.
+                    if version <= 3:
+                        # v3 -> v4: original split fields remain in the input tables.
+                        columns = {row[1] for row in con.execute(
+                            "PRAGMA table_info(item_components_resolved)")}
+                        if not {"split_basis", "split_fraction", "mass_fraction"} <= columns:
+                            raise RuntimeError("Unexpected resolved component columns; no changes made.")
+                        con.execute("ALTER TABLE item_components_resolved DROP COLUMN split_basis")
+                        con.execute("ALTER TABLE item_components_resolved DROP COLUMN split_fraction")
+                    # v4 -> v5: keep the wide survey staging table, removing
+                    # derived mappings and restoring the observed tyre flag.
+                    derived_fields = (
+                        "wall_int_frame_item_name", "cooking_fuel_item_name",
+                        "heating_fuel_item_name", "lighting_fuel_item_name",
+                        "other_fuel_item_name",
+                    )
                     columns = {row[1] for row in con.execute(
-                        "PRAGMA table_info(item_components_resolved)")}
-                    if not {"split_basis", "split_fraction", "mass_fraction"} <= columns:
-                        raise RuntimeError("Unexpected resolved component columns; no changes made.")
-                    if sqlite3.sqlite_version_info < (3, 35, 0):
-                        raise RuntimeError("The v4 migration requires SQLite 3.35 or newer; no changes made.")
-                    con.execute("ALTER TABLE item_components_resolved DROP COLUMN split_basis")
-                    con.execute("ALTER TABLE item_components_resolved DROP COLUMN split_fraction")
+                        "PRAGMA table_info(dwelling_observations)")}
+                    if not set(derived_fields) <= columns or "tyres_on_roof" in columns:
+                        raise RuntimeError("Unexpected dwelling survey columns; no changes made.")
+                    for field in derived_fields:
+                        con.execute(f'ALTER TABLE dwelling_observations DROP COLUMN "{field}"')
+                    con.execute("""
+                        ALTER TABLE dwelling_observations ADD COLUMN tyres_on_roof TEXT
+                        CHECK (tyres_on_roof IN ('yes', 'no'))
+                    """)
+                    survey_rows_exist = con.execute(
+                        "SELECT 1 FROM dwelling_observations LIMIT 1"
+                    ).fetchone() is not None
                     if con.execute("PRAGMA foreign_key_check").fetchone() is not None:
                         raise RuntimeError("Foreign key check failed during migration.")
                     con.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                     con.commit()
                     print(f"Migrated IS inventory database from v{version} to v{SCHEMA_VERSION}: {db_path}")
+                    if survey_rows_exist:
+                        print("Existing survey rows retained; reingest the updated dwelling_survey.xlsx "
+                              "to populate tyres_on_roof and refresh tyre quantities.")
                     return
 
                 # Only the known v1 table set, without custom views/triggers,
@@ -420,13 +440,13 @@ def init_database(sqlite_path: str | Path) -> None:
                 AND name NOT LIKE 'sqlite_%'
             """)}
             if actual_tables != EXPECTED_TABLES:
-                raise RuntimeError("Embedded SCHEMA_SQL does not match the expected v4 table set.")
+                raise RuntimeError("Embedded SCHEMA_SQL does not match the expected v5 table set.")
             if con.execute("PRAGMA foreign_key_check;").fetchone() is not None:
                 raise RuntimeError("Foreign key check failed during initialisation.")
             con.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
             con.commit()
             if upgrading:
-                print(f"Upgraded blank IS inventory database from v1 to v4: {db_path}")
+                print(f"Upgraded blank IS inventory database from v1 to v5: {db_path}")
             else:
                 print(f"Initialised blank IS inventory database: {db_path}")
             print(f"Created {len(EXPECTED_TABLES)} empty input and item-resolution tables (schema v{SCHEMA_VERSION}).")

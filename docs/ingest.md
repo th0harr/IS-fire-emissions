@@ -1,7 +1,7 @@
 # Ingestion System Architecture
 
 This document describes the IS ingestion framework implemented by `scripts/ingest.py`.
-The current registered ingest types are `vocab` and `rules`. Ingestion stages
+The current registered ingest types are `vocab`, `rules` and `survey`. Ingestion stages
 input values only; it does not resolve item properties or calculate carbon stocks.
 
 ## Path Resolution
@@ -12,7 +12,7 @@ use `config/vocab` relative to `IS_inventory_db`.
 
 Add `rules` to `db_roots.IS_inventory_db.raw_types` and set
 `paths.rules.rel_raw` to `config/vocab`. Keep the existing `vocab` and `survey`
-entries; survey ingestion is not yet registered. Remove the old `resolution`
+entries; `survey` uses `raw/surveys`. Remove the old `resolution`
 CLI path key. The `rules` CLI currently ingests item rules only; additional
 resolution worksheets may be supported later. The internal source type remains
 `resolution` for database provenance and compatibility with existing sources.
@@ -21,6 +21,7 @@ resolution worksheets may be supported later. The internal source type remains
 |---|---|---|---|
 | `vocab` | `IS_item_material_inputs.xlsx` | `scripts/inventory/ingest_vocab.py` | `scripts/inventory/vocab.py` |
 | `rules` | `IS_inventory_resolution.xlsx` | `scripts/inventory/ingest_item_resolution.py` | `scripts/inventory/item_resolution.py` |
+| `survey` | `dwelling_survey.xlsx` | `scripts/inventory/ingest_dwelling_survey.py` | `scripts/inventory/dwelling.py` |
 
 `--scan` looks for the exact canonical filename. Versioned archives are ignored.
 `--file` accepts a single explicit path with the same canonical filename.
@@ -87,6 +88,30 @@ in item-proxy dependencies. Blank optional notes and warning codes are permitted
 staged but are reserved for future numerical resolution; the CLI flags them explicitly.
 No proxy masses or equivalent fractions are calculated at ingestion.
 
+## Dwelling survey ingestion
+
+The canonical `dwelling_survey.xlsx` workbook is located in `raw/surveys`.
+The `dwelling` worksheet contains 44 fields, all staged together in
+`dwelling_observations`, with database-generated `dwelling_id`, workbook
+`source_id`, Excel `source_row` and nullable `warning_codes`. `settlements`
+is populated from the distinct name/code pairs. Vocabulary must be present
+first to satisfy item-name foreign keys.
+
+- Read the controlled input headers directly; no spelling or case correction.
+- Validate unique case IDs, consistent settlement name/code pairs, numeric
+  types and non-negative quantities, and `yes`/`no`/blank boolean observations.
+- Preserve all observed quantities and classifications, including explicit
+  zeros, blank quantities (SQL NULL) and contradictory observations.
+- Keep `tyres_on_roof` and `tyres_roof_count` independently. No proxy quantities
+  or material assignments are made during ingestion.
+- Ingest a changed survey as a complete replacement snapshot in one transaction.
+  Preserve historical workbook sources, ingestion logs and warning records;
+  old dwelling foreign keys in warnings become NULL, while case/source provenance
+  remains. Internal dwelling IDs are snapshot-specific; use `case_id` for
+  matching across versions. Unchanged active workbooks are skipped.
+- Preserve item-level resolved stocks. In schema v5 there are no derived dwelling
+  tables; invalidate those outputs when implementing the dwelling resolver.
+
 ## Source tracking and replacement
 
 File content is hashed using SHA-256. An identical active source is a no-op. A
@@ -97,14 +122,14 @@ The log's `rows_inserted` counts new definitions and inserted replacement child
 rows; updates and invalidated derived rows are described in the log message.
 Previously ingested workbook contents must still be archived externally.
 
-When either workbook changes, `item_components_resolved` and `item_carbon_stock`
+When either the vocabulary or item-resolution workbook changes, `item_components_resolved` and `item_carbon_stock`
 are cleared in dependency order within the same transaction. The numerical resolver
 must rebuild them before they are used for modelling. Failed ingestion leaves the
 previous inputs, model-facing results and active-source records intact.
 
 ## CLI
 
-Run the initialiser to create or migrate to schema v4 before ingestion.
+Run the initialiser to create or migrate to schema v5 before ingestion.
 Vocabulary must be staged before resolution rules. The ingestion wrappers
 import `SCHEMA_VERSION` from the initialiser, so the v4 removal of duplicate
 input split fields from the resolved component table requires no ingestion
@@ -116,15 +141,18 @@ python -m scripts.ingest --profile tom --db IS_inventory_db --type vocab --scan
 python -m scripts.ingest --profile tom --db IS_inventory_db --type vocab --scan --apply
 python -m scripts.ingest --profile tom --db IS_inventory_db --type rules --scan
 python -m scripts.ingest --profile tom --db IS_inventory_db --type rules --scan --apply
+python -m scripts.ingest --profile tom --db IS_inventory_db --type survey --scan
+python -m scripts.ingest --profile tom --db IS_inventory_db --type survey --scan --apply
 python -m scripts.check_db_status --profile tom --db IS_inventory_db
 ```
 
 For the current workbooks, expect 18 literature sources, 27 materials, 46 items,
-66 components, eight geometry definitions and seven rule rows for four items.
+66 components, eight geometry definitions, seven rule rows for four items,
+542 dwelling observations and nine settlements.
 
 ## Subsequent stages
 
-The numerical item-property resolver is implemented separately; see `model.md` for its CLI and methods. Dwelling survey ingestion remains to be implemented. The input tables remain independent of modelling assumptions.
+The numerical item-property resolver is implemented separately; see `model.md` for its CLI and methods. Dwelling survey ingestion is implemented; dwelling rules and numerical resolution remain to be implemented. The input tables remain independent of modelling assumptions.
 
 ## Future SF back-port
 

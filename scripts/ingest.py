@@ -11,11 +11,13 @@ from scripts.db_lock import acquire_lock, release_lock, DatabaseLockedError
 from scripts.path_config import load_local_paths_config, resolve_paths
 from scripts.inventory import ingest_vocab
 from scripts.inventory import ingest_item_resolution
+from scripts.inventory import ingest_dwelling_survey
 
 
 INGESTERS = {
     "vocab": ingest_vocab,
     "rules": ingest_item_resolution,
+    "survey": ingest_dwelling_survey,
 }
 
 

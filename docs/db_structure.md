@@ -1,6 +1,6 @@
 # IS Inventory Database structure
 
-Schema version 4 — operational inputs, item resolution rules and model-facing item properties. All tables are empty on initialisation.
+Schema version 5 — operational inputs, item resolution rules and model-facing item properties. All tables are empty on initialisation.
 
 ```text
 IS_inventory_db/
@@ -112,12 +112,11 @@ IS_inventory_db/
    │  │  ├─ wall_ext_cladding_item_name [FK]           # External wall cladding item
    │  │  ├─ wall_ext_frame_item_name [FK]              # External wall framing item
    │  │  ├─ wall_int_cladding_item_name [FK]           # Internal wall cladding item
-   │  │  ├─ wall_int_wooden_frame                      # Surveyed internal wooden-frame response
-   │  │  ├─ wall_int_frame_item_name [FK]              # Internal wall framing item
+   │  │  ├─ wall_int_wooden_frame                      # Surveyed internal wooden-frame response (yes/no; NULL if missing)
    │  │  ├─ floor_covering_item_name [FK]              # Floor covering item
    │  │  ├─ roof_covering_item_name [FK]               # Roof covering item
    │  │  ├─ roof_frame_item_name [FK]                  # Roof framing item
-   │  │  ├─ tyres_roof_count                           # Number of tyres on roof
+   │  │  ├─ tyres_roof_count                           # Recorded number of tyres on roof (NULL if blank)
    │  │  ├─ mattress_count                             # Number of mattresses
    │  │  ├─ mattress_item_name [FK]                    # Mattress item variant
    │  │  ├─ wardrobe_count                             # Number of wardrobes
@@ -140,18 +139,15 @@ IS_inventory_db/
    │  │  ├─ tv_computer_count                          # Number of TVs / computers
    │  │  ├─ other_electrical_count                     # Number of other electrical items
    │  │  ├─ cooking_energy_source                      # Cooking energy source as supplied
-   │  │  ├─ cooking_fuel_item_name [FK]                # Mapped cooking fuel item
-   │  │  ├─ cooking_fuel_quantity                      # Cooking fuel quantity (item reference unit)
+   │  │  ├─ cooking_fuel_quantity                      # Cooking fuel quantity as supplied (units resolved later)
    │  │  ├─ heating_energy_source                      # Heating energy source as supplied
-   │  │  ├─ heating_fuel_item_name [FK]                # Mapped heating fuel item
-   │  │  ├─ heating_fuel_quantity                      # Heating fuel quantity (item reference unit)
+   │  │  ├─ heating_fuel_quantity                      # Heating fuel quantity as supplied (units resolved later)
    │  │  ├─ lighting_energy_source                     # Lighting energy source as supplied
-   │  │  ├─ lighting_fuel_item_name [FK]               # Mapped lighting fuel item
-   │  │  ├─ lighting_fuel_quantity                     # Lighting fuel quantity (item reference unit)
+   │  │  ├─ lighting_fuel_quantity                     # Lighting fuel quantity as supplied (units resolved later)
    │  │  ├─ other_energy_source                        # Other energy source as supplied
-   │  │  ├─ other_fuel_item_name [FK]                  # Mapped other fuel item
-   │  │  ├─ other_fuel_quantity                        # Other fuel quantity (item reference unit)
-   │  │  └─ warning_codes                              # Record-level ingestion warning codes
+   │  │  ├─ other_fuel_quantity                        # Other fuel quantity as supplied (units resolved later)
+   │  │  ├─ warning_codes                              # Record-level ingestion warning codes
+   │  │  └─ tyres_on_roof                              # Surveyed tyre presence (yes/no; NULL if missing)
    │  │
    │  ├─ geometry_parameters        # General dwelling geometry assumptions (initially empty)
    │  │  ├─ parameter_name [PK]                        # Unique geometry parameter identifier
@@ -252,18 +248,21 @@ IS_inventory_db/
 - `[PK]` = primary key; `[FK]` = foreign key; `[UNIQUE]` = unique field. `item_components` has a composite primary key (`item_name`, `component_number`).
 - `sources` records ingested workbook provenance; `literature_sources` records bibliographic references. The vocabulary `source` and `materials.composition_source` fields retain citation text rather than acting as foreign keys to `literature_sources`.
 - One active canonical source is permitted per input type (`vocab`, `survey` or `resolution`). Previously ingested source records can remain inactive.
-- `dwelling_observations` retains the 48 survey columns and adds four database fields (`dwelling_id`, `source_id`, `source_row`, `warning_codes`). Both `case_id` and the pair (`source_id`, `source_row`) are unique. `case_id` is stored as text to preserve its formatting.
+- `dwelling_observations` retains all 44 survey columns in a single staging table and adds four database fields (`dwelling_id`, `source_id`, `source_row`, `warning_codes`). Both `case_id` and the pair (`source_id`, `source_row`) are unique. `case_id` is stored as text to preserve its formatting.
 - The pair (`settlement_code`, `settlement_name`) in `dwelling_observations` references the corresponding unique pair in `settlements`. All survey fields ending in `_item_name` reference `item_dictionary.item_name`.
+- Schema v5 removes `wall_int_frame_item_name` and the four `*_fuel_item_name` fields (cooking, heating, lighting and other). The original wooden-frame response and energy-source classifications are retained; the corresponding model-facing item identifiers will be derived during dwelling resolution. `tyres_on_roof` and `tyres_roof_count` remain independent observations. The new column is appended in the database; survey ingestion will match by header name, not column position.
+- Preserve `yes`/`no` as text and blanks as NULL in the staging table. Boolean conversion to integer 1/0 belongs in the future resolver. Zero-valued geometry may indicate genuine absence or missing information introduced during the original survey preparation; do not infer which during ingestion. Retain the supplied values and apply agreed resolution policies later.
+- The expected survey population is 542 dwelling observations and nine settlements after ingestion. No survey resolution, category eligibility or dwelling carbon-stock tables are introduced in v5.
 - Deleting an item definition cascades to its `item_components` and `fixed_geometry` rows; referenced survey observations and assumed inventory must be resolved before the item can be deleted. The relevant vocabulary and settlement foreign keys support cascading key updates.
 - Unknown numerical or item/material values can be `NULL` where the schema permits. Zero remains distinct from `NULL`. The schema checks numerical ranges (including non-negative counts, masses and quantities, positive densities, and fractions between 0 and 1), but ingestion must validate integer counts, component mass-fraction totals and other cross-field consistency.
 - `geometry_parameters`, `assumed_inventory` and `warning_definitions` are initially empty. The item resolver uses `warnings.run_id` to distinguish applied runs; there is currently no model-run table or foreign key for it. Historical warnings retain case and source-row provenance if a dwelling observation is removed.
 - All 16 operational and item-resolution tables are empty after initialisation. No resolution rules or calculated values are seeded by initialisation. Dwelling-level geometry resolution, dwelling carbon stocks and statistical output tables remain future work.
 
-## Item resolution (schema v4)
+## Item resolution (unchanged in schema v5)
 
 ### Input data and derived properties
 
-- The existing `item_dictionary`, `item_components`, `materials` and `fixed_geometry` tables retain the independent input definitions. Unresolved components remain as supplied; the resolver must not replace them in these tables. The wide survey table is unchanged.
+- The existing `item_dictionary`, `item_components`, `materials` and `fixed_geometry` tables retain the independent input definitions. Unresolved components remain as supplied; the resolver must not replace them in these tables. The survey remains a separate wide staging table; schema v5 removes only its redundant derived mappings and restores tyre presence.
 - `materials` is the single source of input density. `fixed_geometry` retains dimensions, coverage, material and method, but no density or calculated reference mass. `item_dictionary.item_mass_kg` remains available for independently specified masses; geometry- or density-derived masses should be blank in the revised input workbook.
 - Material calorific values are optional non-negative values in MJ/kg. `calorific_value_basis` and `calorific_value_source` are optional metadata; absence or `unspecified` should not generate an error or warning. Missing numerical calorific values only affect computations that actually need them.
 - There is no whole-item calorific override. Item calorific values are derived from material mass fractions and material calorific values. Carbon is calculated independently from `kgC_kg` and the fossil/biogenic ratios; calorific values affect carbon estimates only when required by a resolution rule.
@@ -285,15 +284,15 @@ IS_inventory_db/
 
 ## Initialisation and schema upgrades
 
-The v4 initialiser creates a new blank database or automatically upgrades the recognised v1 table set when all 13 tables are empty. It rejects populated v1 databases and unrecognised schemas rather than deleting their contents. The v2-to-v3 change renames `materials.source` to `materials.composition_source`. The v3-to-v4 change removes `split_basis` and `split_fraction` from `item_components_resolved` only. Existing staging records, resolution rules, source records, logs, warnings and all remaining model-facing values are preserved. An existing v2 database receives both changes in a single transaction. The column-removal migration requires SQLite 3.35 or newer. All upgrades are transactional. The normal command is unchanged:
+The v5 initialiser creates a new blank database or automatically upgrades the recognised v1 table set when all 13 tables are empty. It rejects populated v1 databases and unrecognised schemas rather than deleting their contents. The v2-to-v3 change renames `materials.source` to `materials.composition_source`. The v3-to-v4 change removes `split_basis` and `split_fraction` from `item_components_resolved` only. The v4-to-v5 change removes the five redundant derived fields from `dwelling_observations` and adds nullable `tyres_on_roof` with a yes/no constraint. Existing rows and all remaining values, including item stocks, resolution rules, source records, logs and warning history, are preserved. Existing v2/v3 databases receive all outstanding changes in a single transaction. Column-removal migrations require SQLite 3.35 or newer. All upgrades are transactional. The normal command is unchanged:
 
 ```powershell
 python -m scripts.inventory.init_IS_inventory_db --profile tom --db IS_inventory_db
 python -m scripts.check_db_status --profile tom --db IS_inventory_db
 ```
 
-Close any open SQLiteStudio transactions and retain a backup before upgrading. Expect schema version 4, 16 tables with zero rows for a blank database, integrity check `ok` and zero foreign key violations. An already initialised v4 database is left unchanged. A migrated database retains its existing row counts. Rebuild resolved item properties using `python -m scripts.model --profile tom --db IS_inventory_db --type resolve_items --apply` if a fresh calculation is required. Reingestion is not required for this schema change. An applied rebuild appends the current run's warnings to warning history.
+Close any open SQLiteStudio transactions and retain a backup before upgrading. Expect schema version 5, 16 tables with zero rows for a blank database, integrity check `ok` and zero foreign key violations. An already initialised v5 database is left unchanged. A migrated database retains its existing row counts. Rebuild resolved item properties using `python -m scripts.model --profile tom --db IS_inventory_db --type resolve_items --apply` if a fresh calculation is required. Vocabulary and item-rule reingestion is not required. If an older database already contains dwelling observations, the new tyre presence field is initially NULL; refresh the survey from the revised workbook once survey ingestion is implemented. An applied rebuild appends the current run's warnings to warning history.
 
-The vocabulary and resolution workbooks are not created by the initialiser. Both have canonical filenames and are ingested from `config/vocab` under the database root. Versioned archive workbooks are ignored. See `ingest.md` for the implemented ingest routines. Item resolution is implemented; see `model.md` for the calculation methods and warning-history conventions. Dwelling survey ingestion remains to be implemented.
+The vocabulary and resolution workbooks are not created by the initialiser. Both have canonical filenames and are ingested from `config/vocab` under the database root. Versioned archive workbooks are ignored. See `ingest.md` for the implemented ingest routines. Item resolution is implemented; see `model.md` for the calculation methods and warning-history conventions. Dwelling survey ingestion remains to be implemented, followed by dwelling resolution rules and model-facing tables in a later schema revision.
 
 The authoritative SQL definition is the `SCHEMA_SQL` string in `scripts/inventory/init_IS_inventory_db.py`. No separate SQL file is required. This document describes that schema and the implemented item resolver behaviour; see `model.md` for the modelling CLI and calculation methods.
