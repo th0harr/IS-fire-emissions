@@ -120,9 +120,9 @@ both files to their respective ingestion modules; no changes to `ingest.py` or
 - Merge the shared literature and warning catalogues; identical citation keys
   such as `MAY2026` occupy one row. Incoming definitions update matching keys,
   while unrelated definitions and historical warning rows are retained.
-- Invalidate only the current dwelling-resolved snapshot before replacing
-  geometry parameters, energy mappings and dwelling rules. Item-level stocks,
-  item rules and survey observations are preserved.
+- Invalidate the current dwelling-resolved snapshot and all four statistical
+  outputs before replacing geometry parameters, energy mappings and dwelling
+  rules. Item-level stocks, item rules and survey observations are preserved.
 - Each workbook has independent change detection, source provenance, validation
   preview and transaction. The scan plans both before applying new files; it
   is not one atomic transaction spanning both workbooks. The current workbooks
@@ -157,9 +157,10 @@ first to satisfy item-name foreign keys.
   old dwelling foreign keys in warnings become NULL, while case/source provenance
   remains. Internal dwelling IDs are snapshot-specific; use `case_id` for
   matching across versions. Unchanged active workbooks are skipped.
-- Preserve item-level resolved stocks. In schema v6, deleting the old survey
-  snapshot cascades to resolved dwelling records, inventory contributions and
-  rule assignments. Historical warning records remain.
+- Preserve item-level resolved stocks. Deleting the old survey snapshot
+  cascades to resolved dwelling records, inventory contributions and rule
+  assignments. Explicitly clear all four item/geometry PMF and summary tables
+  before replacement, including pooled rows. Historical warning records remain.
 
 ## Source tracking and replacement
 
@@ -171,21 +172,34 @@ The log's `rows_inserted` counts new definitions and inserted replacement child
 rows; updates and invalidated derived rows are described in the log message.
 Previously ingested workbook contents must still be archived externally.
 
-When either the vocabulary or item-resolution workbook changes, the resolved
-dwelling snapshot, `item_components_resolved` and `item_carbon_stock` are cleared
-in dependency order within the same transaction. Changing the survey or dwelling
-rules invalidates only the dependent dwelling outputs. The numerical resolvers
-must rebuild the affected outputs before modelling. Failed ingestion leaves the
-previous inputs, model-facing results and active-source records intact for that
-workbook transaction. Historical source and warning records remain available.
+When either the vocabulary or item-resolution workbook changes, all four
+statistical outputs, the resolved dwelling snapshot, `item_components_resolved`
+and `item_carbon_stock` are cleared in dependency order within the same
+transaction. Changing the survey or dwelling rules clears the statistical
+outputs and dependent dwelling results while retaining item reference stocks.
+
+The shared `scripts/inventory/statistical_outputs.py` helper clears
+`item_quantity_pmf`, `item_quantity_summary`, `dwelling_geometry_pmf` and
+`dwelling_geometry_summary`, including pooled rows. These tables do not have
+dwelling foreign keys, so survey or dwelling deletion alone cannot invalidate
+them by cascade. The helper does not commit; its caller owns the transaction.
+
+Rebuild with `resolve_items`, `resolve_dwellings` and `inventory` after a
+vocabulary/item-rule change, or with `resolve_dwellings` and `inventory` after
+a survey/dwelling-rule change. An unchanged active workbook remains a no-op.
+Preview runs invalidation only in their temporary validation copy. Failed
+ingestion leaves the previous inputs, statistical/model-facing results and
+active-source records intact for that workbook transaction. Historical source
+and warning records remain available.
 
 ## CLI
 
-Run the initialiser to create or migrate to schema v6 before ingestion.
+Use schema v7 for ingestion and modelling. Run the initialiser only when
+creating or upgrading a database; an existing v7 database needs no rebuild.
 Vocabulary must be staged before resolution rules. The ingestion wrappers
 import `SCHEMA_VERSION` from the initialiser. Existing staged inputs do not
-need to be reingested after the v5-to-v6 migration. Original rule split fields
-remain in `item_resolution_rules`. The existing `rules --scan` command now
+need to be reingested solely because of the v5-to-v6 or v6-to-v7 migrations.
+Original rule split fields remain in `item_resolution_rules`. The existing `rules --scan` command now
 includes both resolution workbooks.
 
 ```powershell
@@ -205,10 +219,13 @@ four items, 19 dwelling rules, 542 dwelling observations and nine settlements.
 
 ## Subsequent stages
 
-The numerical item-property resolver is implemented separately; see `model.md`
-for its CLI and methods. Dwelling survey and resolution-rule ingestion are
-implemented. The numerical dwelling resolver and subsequent carbon-stock and
-statistical calculations remain to be implemented.
+The numerical item-property resolver, dwelling resolver (including partition
+inference), and empirical item/geometry distribution builder are implemented
+separately. See `model.md` for their methods and
+[quick_run.md](../quick_run.md) for the ordered
+preview/apply commands. The `inventory` model action follows dwelling resolution.
+Dwelling carbon-stock aggregation, predictive event distributions and emissions
+remain subsequent stages.
 
 ## Future SF back-port
 

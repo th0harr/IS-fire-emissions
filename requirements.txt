@@ -1,2 +1,6 @@
-PyYAML
-openpyxl
+pandas          # data manipulation
+openpyxl        # Excel (.xlsx) reading and report writing
+matplotlib      # inventory and model-report figures
+pyyaml          # local path config
+requests        # HTTP requests for Amazon price scraping    
+beautifulsoup4  # HTML parsing for Amazon search result pages 

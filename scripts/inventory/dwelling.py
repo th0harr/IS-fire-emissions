@@ -6,6 +6,7 @@ from scripts.ingest_utils import (
     WorkbookInput, IngestLogEntry, activate_source, insert_rows,
     number, text_value, record_ingest_run, utc_now_iso,
 )
+from scripts.inventory.dwelling_resolution import invalidate_dwelling_results
 
 EXPECTED_FILENAME = 'dwelling_survey.xlsx'
 SOURCE_TYPE = 'survey'
@@ -86,10 +87,11 @@ def ingest_dwelling_survey(con: sqlite3.Connection, workbook: WorkbookInput, pat
     if not con.execute('SELECT 1 FROM item_dictionary LIMIT 1').fetchone():
         raise ValueError('Ingest the item and material vocabulary before the dwelling survey')
 
+    # Clear all resolved and statistical outputs before replacing observations
+    # or removing settlements. Pooled statistics cannot be cleared by FKs.
+    invalidated = invalidate_dwelling_results(con)
     activate_source(con, workbook.source_id, SOURCE_TYPE, path, 'Standardised IRIS dwelling survey')
     # Delete observations before replacing settlement definitions to respect FKs.
-    # In schema v5 there are no derived dwelling tables yet. Add dependent
-    # dwelling-result invalidation here when those tables are introduced.
     observations_deleted = con.execute('DELETE FROM dwelling_observations').rowcount
     old_codes = {row[0] for row in con.execute('SELECT settlement_code FROM settlements')}
     new_codes = {row['settlement_code'] for row in settlements}
@@ -104,10 +106,13 @@ def ingest_dwelling_survey(con: sqlite3.Connection, workbook: WorkbookInput, pat
         source_id=workbook.source_id, data_source_type=SOURCE_TYPE,
         action='ingest', status='success',
         message=f'{observations_deleted} previous dwelling observations replaced; '
-                f'{len(old_codes & new_codes)} settlement definitions refreshed.',
+                f'{len(old_codes & new_codes)} settlement definitions refreshed; '
+                f'{invalidated} derived dwelling/statistical rows invalidated.',
         started_utc=started, finished_utc=utc_now_iso(),
-        rows_inserted=len(dwellings) + len(new_codes - old_codes), rows_deleted=rows_deleted,
+        rows_inserted=len(dwellings) + len(new_codes - old_codes),
+        rows_deleted=rows_deleted + invalidated,
     ))
     return {'dwelling_observations': len(dwellings), 'settlements': len(settlements),
             'observations_replaced': observations_deleted,
-            'settlements_updated': len(old_codes & new_codes), 'rows_deleted': rows_deleted}
+            'settlements_updated': len(old_codes & new_codes), 'rows_deleted': rows_deleted,
+            'derived_rows_invalidated': invalidated}

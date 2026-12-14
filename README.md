@@ -1,19 +1,65 @@
-# IS fire emissions — initial database setup
+# IS emissions: pooled comparison by inventory type
 
-This starter contains only the blank database initialisation and a read-only status check. The existing SF project is not needed or modified. Extract the contents into a new `IS-fire-emissions` folder. Review `config/local_paths.yaml` and `scripts/inventory/schema.sql` before running.
+This reporting update adds one figure with four rows: fixed combustibles,
+movable items, stored fuels and the whole-dwelling total. It extends the existing
+IS emissions reporting layer, including the combined biogenic/fossil item plots
+and blue total-CO2 plots.
 
-From the project root in PowerShell:
+## Install and run
+
+Copy the archive contents into the existing `IS-fire-emissions` repository root,
+preserving the `scripts/` and `docs/` paths and replacing the corresponding files.
+It contains two updated reporting modules, the current shared colour definitions,
+and updated documentation. It contains no database, local-path configuration or
+development tests.
+
+With the usual virtual environment active, regenerate the complete report:
 
 ```powershell
-py -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
-python -m scripts.inventory.init_IS_inventory_db --profile tom --db IS_inventory_db
-python -m scripts.check_db_status --profile tom --db IS_inventory_db
+python -m scripts.fire.model_report --profile tom --db IS_inventory_db --stage all --write
 ```
 
-The target is `<sharepoint_root>/IS_inventory_db/database/pooled_inventory.sqlite`. The initialiser creates missing directories, creates the schema in a transaction, refuses an unrecognised non-empty database and leaves an already initialised version-1 database unchanged. It does not ingest data. The cooperative lock is inherited from SF; do not use multiple concurrent writers on the synced folder.
+For this plotting change, no database rebuild, schema migration, ingest or model
+recalculation is required. The existing emissions snapshot must already be
+available from the previously installed emissions layer.
 
-The schema keeps the 48 current survey columns including unique text `case_id`, adds `dwelling_id`, `source_id`, `source_row` and `warning_codes`, and normalises constituent materials into `item_components`. `NULL` is allowed for unresolved masses, material properties, item references, counts and geometry. The numeric zero is not automatically converted to NULL. Ingest logic will validate references, partial contributions, component totals and formula caches. `sources.is_active` supports canonical workbook replacement while retaining file hashes and historical logs. Warning definitions, geometry parameters and assumed inventory are empty until needed. The warning `run_id` is a nullable placeholder until modelling run tracking is defined.
+The usual timestamped report directory now includes:
 
-Vocabulary and survey ingestion, geometry and carbon-stock calculations, and statistical distributions are not implemented in this starter. Do not copy the original SF ingestion dispatcher unchanged: it imports SF-specific modules.
+```text
+emissions/emissions_pooled_by_inventory_type.png
+emissions/emissions_pooled_by_inventory_type.pdf
+```
+
+The PNG is exported at 300 dpi and the PDF contains one vector figure page.
+There are now nine emissions figure pairs and 27 figure pairs across all stages.
+The default combined workbook retains its 29 worksheets.
+
+## Figure interpretation
+
+- The plot uses the stored pooled central-scenario means, in kg CO2 per
+  representative dwelling. It does not average the settlement means or add
+  emissions across the surveyed dwellings.
+- Biogenic CO2 is dark green and fossil CO2 is dark red. Each bar-end label gives
+  their combined mean in blue. The total row is separated and shaded.
+- Means include valid item-absence zeros. The three inventory types retain their
+  separately eligible samples. The total row shows all three sample sizes in
+  fixed / movable / fuel order.
+- The whole-dwelling result is the stored sum of the three category means.
+  Category and whole-dwelling quartiles are not inferred from the item quartiles.
+- Missing values are shown as unavailable; genuine zeros remain zero. The small
+  biogenic contribution from stored fuels retains its true scale.
+
+The figure is attached to the existing summary table's plotting settings, so
+it adds no worksheet or statistical calculation. The workbook's emissions tab
+and header colours remain green.
+
+## Verification
+
+The six existing reporting checks passed, and the complete reporting command
+successfully exported 27 PNG/PDF pairs. The new PDF is one page and the figure
+was visually checked. All 26 existing PNG files were identical to their previous
+exports. All workbook cell values were unchanged except the report timestamp.
+The database and saved emissions snapshot were byte-for-byte unchanged.
+
+The supplied example figure was generated from the available validated model
+snapshot. Run the reporting command locally to use your current saved results.

@@ -3,9 +3,10 @@
 Run from the project root:
     python -m scripts.inventory.init_IS_inventory_db --profile tom --db IS_inventory_db
 
-An empty v1 database is upgraded to v7. Recognised v2-v6 databases
+An empty v1 database is upgraded to v8. Recognised v2-v7 databases
 are migrated transactionally, preserving existing rows and retained fields.
-Schema v7 adds inferred partition bounds and empirical inventory/geometry distributions.
+Schema v8 adds PMF-derived representative-dwelling carbon and fuel-load outputs.
+The four new result tables start empty; calculation builders populate them later.
 Populated v1 databases require a separate migration and are not modified.
 """
 from __future__ import annotations
@@ -17,11 +18,11 @@ from pathlib import Path
 from scripts.db_lock import acquire_lock, release_lock
 from scripts.path_config import load_local_paths_config, resolve_db_path
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 # Database schema (edit table definitions here).
 SCHEMA_SQL = r"""
--- IS inventory input and item-resolution schema, version 7
+-- IS inventory input and item-resolution schema, version 8
 -- No inventory observations or model outputs are populated by initialisation.
 
 -- Source workbooks and their ingestion history
@@ -523,6 +524,272 @@ CREATE UNIQUE INDEX idx_geometry_summary_pooled ON dwelling_geometry_summary(geo
 """
 SCHEMA_SQL += STATISTICAL_SCHEMA_SQL
 
+# PMF-derived representative output schema added in v8. These are grouped
+# model estimates, never additional records for individual survey dwellings.
+CALCULATED_OUTPUT_SCHEMA_SQL = r"""
+-- This redundant index permits composite output FKs to enforce the item's
+-- category and reference unit. It does not change the dictionary's rows/fields.
+CREATE UNIQUE INDEX idx_item_dictionary_output_reference
+    ON item_dictionary(item_name, type, reference_unit);
+
+-- Detail means use the full quantity PMF including absence zeros. Conditional
+-- fields use quantity > 0, and may legitimately be zero in carbon/energy units.
+-- Optional quartile fields are NULL until calculated; result_status describes
+-- the main expected values, not whether optional summaries were requested.
+-- input_signature records the actual PMF/property inputs; timestamps alone do
+-- not identify a model input state. All four result tables start empty.
+CREATE TABLE dwelling_item_carbon_stock (
+    settlement_code TEXT REFERENCES settlements(settlement_code) ON UPDATE CASCADE,
+    item_category TEXT NOT NULL CHECK (item_category IN ('item_fixed', 'item_movable', 'item_fuel')),
+    item_name TEXT NOT NULL,
+    reference_unit TEXT NOT NULL CHECK (reference_unit IN ('item', 'm2', 'm', 'L', 'kg')),
+    n_observations INTEGER NOT NULL CHECK (n_observations >= 0),
+    n_present INTEGER NOT NULL CHECK (n_present BETWEEN 0 AND n_observations),
+    occurrence_probability REAL CHECK (occurrence_probability BETWEEN 0 AND 1),
+    expected_total_carbon_kgC REAL CHECK (expected_total_carbon_kgC >= 0),
+    expected_fossil_carbon_kgC REAL CHECK (expected_fossil_carbon_kgC >= 0),
+    expected_biog_carbon_kgC REAL CHECK (expected_biog_carbon_kgC >= 0),
+    q25_total_carbon_kgC REAL CHECK (q25_total_carbon_kgC >= 0),
+    median_total_carbon_kgC REAL CHECK (median_total_carbon_kgC >= 0),
+    q75_total_carbon_kgC REAL CHECK (q75_total_carbon_kgC >= 0),
+    q25_fossil_carbon_kgC REAL CHECK (q25_fossil_carbon_kgC >= 0),
+    median_fossil_carbon_kgC REAL CHECK (median_fossil_carbon_kgC >= 0),
+    q75_fossil_carbon_kgC REAL CHECK (q75_fossil_carbon_kgC >= 0),
+    q25_biog_carbon_kgC REAL CHECK (q25_biog_carbon_kgC >= 0),
+    median_biog_carbon_kgC REAL CHECK (median_biog_carbon_kgC >= 0),
+    q75_biog_carbon_kgC REAL CHECK (q75_biog_carbon_kgC >= 0),
+    mean_total_carbon_if_present_kgC REAL CHECK (mean_total_carbon_if_present_kgC >= 0),
+    q25_total_carbon_if_present_kgC REAL CHECK (q25_total_carbon_if_present_kgC >= 0),
+    median_total_carbon_if_present_kgC REAL CHECK (median_total_carbon_if_present_kgC >= 0),
+    q75_total_carbon_if_present_kgC REAL CHECK (q75_total_carbon_if_present_kgC >= 0),
+    mean_fossil_carbon_if_present_kgC REAL CHECK (mean_fossil_carbon_if_present_kgC >= 0),
+    q25_fossil_carbon_if_present_kgC REAL CHECK (q25_fossil_carbon_if_present_kgC >= 0),
+    median_fossil_carbon_if_present_kgC REAL CHECK (median_fossil_carbon_if_present_kgC >= 0),
+    q75_fossil_carbon_if_present_kgC REAL CHECK (q75_fossil_carbon_if_present_kgC >= 0),
+    mean_biog_carbon_if_present_kgC REAL CHECK (mean_biog_carbon_if_present_kgC >= 0),
+    q25_biog_carbon_if_present_kgC REAL CHECK (q25_biog_carbon_if_present_kgC >= 0),
+    median_biog_carbon_if_present_kgC REAL CHECK (median_biog_carbon_if_present_kgC >= 0),
+    q75_biog_carbon_if_present_kgC REAL CHECK (q75_biog_carbon_if_present_kgC >= 0),
+    result_status TEXT NOT NULL CHECK (result_status IN ('complete', 'incomplete', 'no_observations')),
+    build_id TEXT NOT NULL CHECK (length(trim(build_id)) > 0),
+    created_at_utc TEXT NOT NULL CHECK (length(trim(created_at_utc)) > 0),
+    input_signature TEXT NOT NULL CHECK (length(trim(input_signature)) > 0),
+    notes TEXT,
+    UNIQUE (settlement_code, item_category, item_name),
+    FOREIGN KEY (item_name, item_category, reference_unit)
+        REFERENCES item_dictionary(item_name, type, reference_unit) ON UPDATE CASCADE ON DELETE CASCADE,
+    CHECK ((n_observations = 0 AND occurrence_probability IS NULL) OR
+           (n_observations > 0 AND occurrence_probability IS NOT NULL AND
+            abs(occurrence_probability - 1.0 * n_present / n_observations) <= 1e-12)),
+    CHECK (n_observations > 0 OR (expected_total_carbon_kgC IS NULL
+            AND expected_fossil_carbon_kgC IS NULL
+            AND expected_biog_carbon_kgC IS NULL
+            AND q25_total_carbon_kgC IS NULL
+            AND median_total_carbon_kgC IS NULL
+            AND q75_total_carbon_kgC IS NULL
+            AND q25_fossil_carbon_kgC IS NULL
+            AND median_fossil_carbon_kgC IS NULL
+            AND q75_fossil_carbon_kgC IS NULL
+            AND q25_biog_carbon_kgC IS NULL
+            AND median_biog_carbon_kgC IS NULL
+            AND q75_biog_carbon_kgC IS NULL
+            AND mean_total_carbon_if_present_kgC IS NULL
+            AND q25_total_carbon_if_present_kgC IS NULL
+            AND median_total_carbon_if_present_kgC IS NULL
+            AND q75_total_carbon_if_present_kgC IS NULL
+            AND mean_fossil_carbon_if_present_kgC IS NULL
+            AND q25_fossil_carbon_if_present_kgC IS NULL
+            AND median_fossil_carbon_if_present_kgC IS NULL
+            AND q75_fossil_carbon_if_present_kgC IS NULL
+            AND mean_biog_carbon_if_present_kgC IS NULL
+            AND q25_biog_carbon_if_present_kgC IS NULL
+            AND median_biog_carbon_if_present_kgC IS NULL
+            AND q75_biog_carbon_if_present_kgC IS NULL)),
+    CHECK (n_present > 0 OR (mean_total_carbon_if_present_kgC IS NULL
+            AND q25_total_carbon_if_present_kgC IS NULL
+            AND median_total_carbon_if_present_kgC IS NULL
+            AND q75_total_carbon_if_present_kgC IS NULL
+            AND mean_fossil_carbon_if_present_kgC IS NULL
+            AND q25_fossil_carbon_if_present_kgC IS NULL
+            AND median_fossil_carbon_if_present_kgC IS NULL
+            AND q75_fossil_carbon_if_present_kgC IS NULL
+            AND mean_biog_carbon_if_present_kgC IS NULL
+            AND q25_biog_carbon_if_present_kgC IS NULL
+            AND median_biog_carbon_if_present_kgC IS NULL
+            AND q75_biog_carbon_if_present_kgC IS NULL)),
+    CHECK ((result_status = 'complete'
+            AND n_observations > 0
+            AND expected_total_carbon_kgC IS NOT NULL
+            AND expected_fossil_carbon_kgC IS NOT NULL
+            AND expected_biog_carbon_kgC IS NOT NULL) OR
+           (result_status = 'incomplete'
+            AND n_observations > 0
+            AND NOT (expected_total_carbon_kgC IS NOT NULL
+            AND expected_fossil_carbon_kgC IS NOT NULL
+            AND expected_biog_carbon_kgC IS NOT NULL)) OR
+           (result_status = 'no_observations' AND n_observations = 0)),
+    CHECK (q25_total_carbon_kgC <= median_total_carbon_kgC),
+    CHECK (median_total_carbon_kgC <= q75_total_carbon_kgC),
+    CHECK (q25_total_carbon_kgC <= q75_total_carbon_kgC),
+    CHECK (q25_total_carbon_if_present_kgC <= median_total_carbon_if_present_kgC),
+    CHECK (median_total_carbon_if_present_kgC <= q75_total_carbon_if_present_kgC),
+    CHECK (q25_total_carbon_if_present_kgC <= q75_total_carbon_if_present_kgC),
+    CHECK (q25_fossil_carbon_kgC <= median_fossil_carbon_kgC),
+    CHECK (median_fossil_carbon_kgC <= q75_fossil_carbon_kgC),
+    CHECK (q25_fossil_carbon_kgC <= q75_fossil_carbon_kgC),
+    CHECK (q25_fossil_carbon_if_present_kgC <= median_fossil_carbon_if_present_kgC),
+    CHECK (median_fossil_carbon_if_present_kgC <= q75_fossil_carbon_if_present_kgC),
+    CHECK (q25_fossil_carbon_if_present_kgC <= q75_fossil_carbon_if_present_kgC),
+    CHECK (q25_biog_carbon_kgC <= median_biog_carbon_kgC),
+    CHECK (median_biog_carbon_kgC <= q75_biog_carbon_kgC),
+    CHECK (q25_biog_carbon_kgC <= q75_biog_carbon_kgC),
+    CHECK (q25_biog_carbon_if_present_kgC <= median_biog_carbon_if_present_kgC),
+    CHECK (median_biog_carbon_if_present_kgC <= q75_biog_carbon_if_present_kgC),
+    CHECK (q25_biog_carbon_if_present_kgC <= q75_biog_carbon_if_present_kgC),
+    CHECK (expected_total_carbon_kgC IS NULL OR expected_fossil_carbon_kgC IS NULL OR expected_biog_carbon_kgC IS NULL OR
+           abs(expected_total_carbon_kgC - expected_fossil_carbon_kgC - expected_biog_carbon_kgC)
+               <= 1e-8 * max(1.0, expected_total_carbon_kgC))
+);
+CREATE UNIQUE INDEX idx_dwelling_item_carbon_stock_pooled ON dwelling_item_carbon_stock(item_category, item_name)
+    WHERE settlement_code IS NULL;
+
+-- Category totals and their whole-dwelling sum. Keep category sample sizes
+-- separately: the whole row is a composite representative estimate, without
+-- an invented overall observation count. Do not sum statistical quartiles.
+-- n_items_resolved counts complete expected contributions, not complete mass.
+CREATE TABLE dwelling_carbon_stock (
+    settlement_code TEXT REFERENCES settlements(settlement_code) ON UPDATE CASCADE,
+    inventory_scope TEXT NOT NULL CHECK (inventory_scope IN ('item_fixed', 'item_movable', 'item_fuel', 'whole_dwelling')),
+    n_fixed INTEGER CHECK (n_fixed >= 0),
+    n_movable INTEGER CHECK (n_movable >= 0),
+    n_fuel INTEGER CHECK (n_fuel >= 0),
+    n_items_expected INTEGER NOT NULL CHECK (n_items_expected >= 0),
+    n_items_resolved INTEGER NOT NULL CHECK (n_items_resolved BETWEEN 0 AND n_items_expected),
+    expected_total_carbon_kgC REAL CHECK (expected_total_carbon_kgC >= 0),
+    expected_fossil_carbon_kgC REAL CHECK (expected_fossil_carbon_kgC >= 0),
+    expected_biog_carbon_kgC REAL CHECK (expected_biog_carbon_kgC >= 0),
+    result_status TEXT NOT NULL CHECK (result_status IN ('complete', 'incomplete', 'no_observations')),
+    build_id TEXT NOT NULL CHECK (length(trim(build_id)) > 0),
+    created_at_utc TEXT NOT NULL CHECK (length(trim(created_at_utc)) > 0),
+    input_signature TEXT NOT NULL CHECK (length(trim(input_signature)) > 0),
+    notes TEXT,
+    UNIQUE (settlement_code, inventory_scope),
+    CHECK ((inventory_scope = 'item_fixed' AND n_fixed IS NOT NULL AND n_movable IS NULL AND n_fuel IS NULL) OR
+           (inventory_scope = 'item_movable' AND n_fixed IS NULL AND n_movable IS NOT NULL AND n_fuel IS NULL) OR
+           (inventory_scope = 'item_fuel' AND n_fixed IS NULL AND n_movable IS NULL AND n_fuel IS NOT NULL) OR
+           (inventory_scope = 'whole_dwelling' AND n_fixed IS NOT NULL AND n_movable IS NOT NULL AND n_fuel IS NOT NULL)),
+    CHECK ((result_status = 'complete' AND n_items_resolved = n_items_expected AND
+            (n_fixed IS NULL OR n_fixed > 0) AND (n_movable IS NULL OR n_movable > 0) AND (n_fuel IS NULL OR n_fuel > 0) AND
+            expected_total_carbon_kgC IS NOT NULL AND expected_fossil_carbon_kgC IS NOT NULL AND expected_biog_carbon_kgC IS NOT NULL) OR
+           (result_status = 'incomplete' AND coalesce(n_fixed, 0) + coalesce(n_movable, 0) + coalesce(n_fuel, 0) > 0 AND
+            NOT (expected_total_carbon_kgC IS NOT NULL AND expected_fossil_carbon_kgC IS NOT NULL AND expected_biog_carbon_kgC IS NOT NULL)) OR
+           (result_status = 'no_observations' AND coalesce(n_fixed, 0) + coalesce(n_movable, 0) + coalesce(n_fuel, 0) = 0 AND
+            n_items_resolved = 0 AND expected_total_carbon_kgC IS NULL AND expected_fossil_carbon_kgC IS NULL AND expected_biog_carbon_kgC IS NULL)),
+    CHECK (expected_total_carbon_kgC IS NULL OR expected_fossil_carbon_kgC IS NULL OR expected_biog_carbon_kgC IS NULL OR
+           abs(expected_total_carbon_kgC - expected_fossil_carbon_kgC - expected_biog_carbon_kgC)
+               <= 1e-8 * max(1.0, expected_total_carbon_kgC))
+);
+CREATE UNIQUE INDEX idx_dwelling_carbon_stock_pooled ON dwelling_carbon_stock(inventory_scope)
+    WHERE settlement_code IS NULL;
+
+CREATE TABLE dwelling_item_fuel_load (
+    settlement_code TEXT REFERENCES settlements(settlement_code) ON UPDATE CASCADE,
+    item_category TEXT NOT NULL CHECK (item_category IN ('item_fixed', 'item_movable', 'item_fuel')),
+    item_name TEXT NOT NULL,
+    reference_unit TEXT NOT NULL CHECK (reference_unit IN ('item', 'm2', 'm', 'L', 'kg')),
+    n_observations INTEGER NOT NULL CHECK (n_observations >= 0),
+    n_present INTEGER NOT NULL CHECK (n_present BETWEEN 0 AND n_observations),
+    occurrence_probability REAL CHECK (occurrence_probability BETWEEN 0 AND 1),
+    expected_fuel_load_MJ REAL CHECK (expected_fuel_load_MJ >= 0),
+    q25_fuel_load_MJ REAL CHECK (q25_fuel_load_MJ >= 0),
+    median_fuel_load_MJ REAL CHECK (median_fuel_load_MJ >= 0),
+    q75_fuel_load_MJ REAL CHECK (q75_fuel_load_MJ >= 0),
+    mean_fuel_load_if_present_MJ REAL CHECK (mean_fuel_load_if_present_MJ >= 0),
+    q25_fuel_load_if_present_MJ REAL CHECK (q25_fuel_load_if_present_MJ >= 0),
+    median_fuel_load_if_present_MJ REAL CHECK (median_fuel_load_if_present_MJ >= 0),
+    q75_fuel_load_if_present_MJ REAL CHECK (q75_fuel_load_if_present_MJ >= 0),
+    result_status TEXT NOT NULL CHECK (result_status IN ('complete', 'incomplete', 'no_observations')),
+    build_id TEXT NOT NULL CHECK (length(trim(build_id)) > 0),
+    created_at_utc TEXT NOT NULL CHECK (length(trim(created_at_utc)) > 0),
+    input_signature TEXT NOT NULL CHECK (length(trim(input_signature)) > 0),
+    notes TEXT,
+    UNIQUE (settlement_code, item_category, item_name),
+    FOREIGN KEY (item_name, item_category, reference_unit)
+        REFERENCES item_dictionary(item_name, type, reference_unit) ON UPDATE CASCADE ON DELETE CASCADE,
+    CHECK ((n_observations = 0 AND occurrence_probability IS NULL) OR
+           (n_observations > 0 AND occurrence_probability IS NOT NULL AND
+            abs(occurrence_probability - 1.0 * n_present / n_observations) <= 1e-12)),
+    CHECK (n_observations > 0 OR (expected_fuel_load_MJ IS NULL
+            AND q25_fuel_load_MJ IS NULL
+            AND median_fuel_load_MJ IS NULL
+            AND q75_fuel_load_MJ IS NULL
+            AND mean_fuel_load_if_present_MJ IS NULL
+            AND q25_fuel_load_if_present_MJ IS NULL
+            AND median_fuel_load_if_present_MJ IS NULL
+            AND q75_fuel_load_if_present_MJ IS NULL)),
+    CHECK (n_present > 0 OR (mean_fuel_load_if_present_MJ IS NULL
+            AND q25_fuel_load_if_present_MJ IS NULL
+            AND median_fuel_load_if_present_MJ IS NULL
+            AND q75_fuel_load_if_present_MJ IS NULL)),
+    CHECK ((result_status = 'complete' AND n_observations > 0 AND expected_fuel_load_MJ IS NOT NULL) OR
+           (result_status = 'incomplete' AND n_observations > 0 AND NOT (expected_fuel_load_MJ IS NOT NULL)) OR
+           (result_status = 'no_observations' AND n_observations = 0)),
+    CHECK (q25_fuel_load_MJ <= median_fuel_load_MJ),
+    CHECK (median_fuel_load_MJ <= q75_fuel_load_MJ),
+    CHECK (q25_fuel_load_MJ <= q75_fuel_load_MJ),
+    CHECK (q25_fuel_load_if_present_MJ <= median_fuel_load_if_present_MJ),
+    CHECK (median_fuel_load_if_present_MJ <= q75_fuel_load_if_present_MJ),
+    CHECK (q25_fuel_load_if_present_MJ <= q75_fuel_load_if_present_MJ)
+);
+CREATE UNIQUE INDEX idx_dwelling_item_fuel_load_pooled ON dwelling_item_fuel_load(item_category, item_name)
+    WHERE settlement_code IS NULL;
+
+-- result_status describes energy completeness. A known load with missing area
+-- remains a complete load and has NULL density. The area is the matching group's
+-- positive-floor-area mean; the ratio is not a mean of dwelling-by-dwelling ratios.
+CREATE TABLE dwelling_fuel_load (
+    settlement_code TEXT REFERENCES settlements(settlement_code) ON UPDATE CASCADE,
+    inventory_scope TEXT NOT NULL CHECK (inventory_scope IN ('item_fixed', 'item_movable', 'item_fuel', 'whole_dwelling')),
+    n_fixed INTEGER CHECK (n_fixed >= 0),
+    n_movable INTEGER CHECK (n_movable >= 0),
+    n_fuel INTEGER CHECK (n_fuel >= 0),
+    n_items_expected INTEGER NOT NULL CHECK (n_items_expected >= 0),
+    n_items_resolved INTEGER NOT NULL CHECK (n_items_resolved BETWEEN 0 AND n_items_expected),
+    expected_fuel_load_MJ REAL CHECK (expected_fuel_load_MJ >= 0),
+    n_floor_area INTEGER NOT NULL CHECK (n_floor_area >= 0),
+    representative_floor_area_m2 REAL CHECK (representative_floor_area_m2 > 0),
+    fuel_load_density_MJ_m2 REAL CHECK (fuel_load_density_MJ_m2 >= 0),
+    density_basis TEXT NOT NULL DEFAULT 'expected_load_over_mean_floor_area'
+        CHECK (density_basis = 'expected_load_over_mean_floor_area'),
+    result_status TEXT NOT NULL CHECK (result_status IN ('complete', 'incomplete', 'no_observations')),
+    build_id TEXT NOT NULL CHECK (length(trim(build_id)) > 0),
+    created_at_utc TEXT NOT NULL CHECK (length(trim(created_at_utc)) > 0),
+    input_signature TEXT NOT NULL CHECK (length(trim(input_signature)) > 0),
+    notes TEXT,
+    UNIQUE (settlement_code, inventory_scope),
+    CHECK ((inventory_scope = 'item_fixed' AND n_fixed IS NOT NULL AND n_movable IS NULL AND n_fuel IS NULL) OR
+           (inventory_scope = 'item_movable' AND n_fixed IS NULL AND n_movable IS NOT NULL AND n_fuel IS NULL) OR
+           (inventory_scope = 'item_fuel' AND n_fixed IS NULL AND n_movable IS NULL AND n_fuel IS NOT NULL) OR
+           (inventory_scope = 'whole_dwelling' AND n_fixed IS NOT NULL AND n_movable IS NOT NULL AND n_fuel IS NOT NULL)),
+    CHECK ((result_status = 'complete' AND n_items_resolved = n_items_expected AND
+            (n_fixed IS NULL OR n_fixed > 0) AND (n_movable IS NULL OR n_movable > 0) AND (n_fuel IS NULL OR n_fuel > 0) AND
+            expected_fuel_load_MJ IS NOT NULL) OR
+           (result_status = 'incomplete' AND coalesce(n_fixed, 0) + coalesce(n_movable, 0) + coalesce(n_fuel, 0) > 0 AND
+            NOT (expected_fuel_load_MJ IS NOT NULL)) OR
+           (result_status = 'no_observations' AND coalesce(n_fixed, 0) + coalesce(n_movable, 0) + coalesce(n_fuel, 0) = 0 AND
+            n_items_resolved = 0 AND expected_fuel_load_MJ IS NULL)),
+    CHECK ((n_floor_area = 0 AND representative_floor_area_m2 IS NULL) OR
+           (n_floor_area > 0 AND representative_floor_area_m2 IS NOT NULL)),
+    CHECK (((expected_fuel_load_MJ IS NULL OR representative_floor_area_m2 IS NULL) AND fuel_load_density_MJ_m2 IS NULL) OR
+           (expected_fuel_load_MJ IS NOT NULL AND representative_floor_area_m2 IS NOT NULL AND fuel_load_density_MJ_m2 IS NOT NULL AND
+            abs(fuel_load_density_MJ_m2 - expected_fuel_load_MJ / representative_floor_area_m2)
+                <= 1e-8 * max(1.0, expected_fuel_load_MJ / representative_floor_area_m2)))
+);
+CREATE UNIQUE INDEX idx_dwelling_fuel_load_pooled ON dwelling_fuel_load(inventory_scope)
+    WHERE settlement_code IS NULL;
+"""
+SCHEMA_SQL += CALCULATED_OUTPUT_SCHEMA_SQL
+
 # Reverse dependency order, used only to rebuild a verified empty v1 database.
 V1_DROP_ORDER = (
     "warnings", "warning_definitions", "assumed_inventory",
@@ -539,10 +806,15 @@ V6_TABLES = (V2_TO_V5_TABLES - {"item_resolution"}) | {
     "dwelling_resolved", "dwelling_inventory_resolved", "dwelling_rule_assignments",
 }
 
-EXPECTED_TABLES = V6_TABLES | {
+V7_TABLES = V6_TABLES | {
     "item_quantity_pmf", "item_quantity_summary",
     "dwelling_geometry_pmf", "dwelling_geometry_summary",
 }
+CALCULATED_OUTPUT_TABLES = {
+    "dwelling_item_carbon_stock", "dwelling_carbon_stock",
+    "dwelling_item_fuel_load", "dwelling_fuel_load",
+}
+EXPECTED_TABLES = V7_TABLES | CALCULATED_OUTPUT_TABLES
 
 
 def execute_schema(con: sqlite3.Connection, schema_sql: str) -> None:
@@ -592,8 +864,15 @@ def migrate_to_v7(con: sqlite3.Connection, version: int) -> None:
     execute_schema(con, STATISTICAL_SCHEMA_SQL)
 
 
+def migrate_to_v8(con: sqlite3.Connection, version: int) -> None:
+    """Keep v7 data/PMFs intact; create only empty calculated-output tables."""
+    if version < 7:
+        migrate_to_v7(con, version)
+    execute_schema(con, CALCULATED_OUTPUT_SCHEMA_SQL)
+
+
 def init_database(sqlite_path: str | Path) -> None:
-    """Create v7 or migrate a recognised database; never erase populated data."""
+    """Create v8 or migrate a recognised database; never erase populated data."""
     db_path = Path(sqlite_path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     lock_file = acquire_lock(db_path, purpose="Initialise IS inventory database")
@@ -618,14 +897,15 @@ def init_database(sqlite_path: str | Path) -> None:
                     return
 
                 if ((version in (2, 3, 4, 5) and tables == V2_TO_V5_TABLES)
-                        or (version == 6 and tables == V6_TABLES)):
-                    migrate_to_v7(con, version)
+                        or (version == 6 and tables == V6_TABLES)
+                        or (version == 7 and tables == V7_TABLES)):
+                    migrate_to_v8(con, version)
                     actual_tables = {row[0] for row in con.execute("""
                         SELECT name FROM sqlite_master WHERE type='table'
                         AND name NOT LIKE 'sqlite_%'
                     """)}
                     if actual_tables != EXPECTED_TABLES:
-                        raise RuntimeError("Migration did not produce the expected v7 table set.")
+                        raise RuntimeError("Migration did not produce the expected v8 table set.")
                     if con.execute("PRAGMA foreign_key_check").fetchone() is not None:
                         raise RuntimeError("Foreign key check failed during migration.")
                     con.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
@@ -658,16 +938,16 @@ def init_database(sqlite_path: str | Path) -> None:
                 AND name NOT LIKE 'sqlite_%'
             """)}
             if actual_tables != EXPECTED_TABLES:
-                raise RuntimeError("Embedded SCHEMA_SQL does not match the expected v7 table set.")
+                raise RuntimeError("Embedded SCHEMA_SQL does not match the expected v8 table set.")
             if con.execute("PRAGMA foreign_key_check;").fetchone() is not None:
                 raise RuntimeError("Foreign key check failed during initialisation.")
             con.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
             con.commit()
             if upgrading:
-                print(f"Upgraded blank IS inventory database from v1 to v7: {db_path}")
+                print(f"Upgraded blank IS inventory database from v1 to v8: {db_path}")
             else:
                 print(f"Initialised blank IS inventory database: {db_path}")
-            print(f"Created {len(EXPECTED_TABLES)} empty input, resolution and statistical tables (schema v{SCHEMA_VERSION}).")
+            print(f"Created {len(EXPECTED_TABLES)} empty input, resolution, statistical and calculated-output tables (schema v{SCHEMA_VERSION}).")
         except Exception:
             con.rollback()
             raise

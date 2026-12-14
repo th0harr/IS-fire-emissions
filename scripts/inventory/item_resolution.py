@@ -14,6 +14,7 @@ from scripts.ingest_utils import (
     WorkbookInput, IngestLogEntry, activate_source, active_source, insert_rows,
     key_set, number, record_ingest_run, text_value, utc_now_iso,
 )
+from scripts.inventory.dwelling_resolution import invalidate_dwelling_results
 
 EXPECTED_FILENAME = 'IS_inventory_resolution.xlsx'
 SOURCE_TYPE = 'resolution'
@@ -21,9 +22,9 @@ SOURCE_TYPE = 'resolution'
 
 def invalidate_item_results(con: sqlite3.Connection) -> int:
     """Delete dependent calculations before replacing their input references."""
-    n = sum(con.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0]
-            for table in ('dwelling_resolved', 'dwelling_inventory_resolved', 'dwelling_rule_assignments'))
-    con.execute('DELETE FROM dwelling_resolved')
+    # Vocabulary, item rules and resolved item properties feed the dwelling
+    # snapshot, which in turn feeds all item and geometry statistics.
+    n = invalidate_dwelling_results(con)
     n += con.execute('DELETE FROM item_components_resolved').rowcount
     return n + con.execute('DELETE FROM item_carbon_stock').rowcount
 

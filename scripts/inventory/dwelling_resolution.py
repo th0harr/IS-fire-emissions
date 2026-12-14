@@ -11,6 +11,7 @@ from scripts.ingest_utils import (
     WorkbookInput, IngestLogEntry, activate_source, active_source,
     insert_rows, key_set, number, record_ingest_run, text_value, utc_now_iso,
 )
+from scripts.inventory.statistical_outputs import invalidate_statistical_results
 
 EXPECTED_FILENAME = 'IS_dwelling_resolutions.xlsx'
 SOURCE_TYPE = 'dwelling_resolution'
@@ -114,9 +115,12 @@ def validate_dwelling_rules(con: sqlite3.Connection, data: dict[str, list[dict]]
 
 
 def invalidate_dwelling_results(con: sqlite3.Connection) -> int:
-    """Clear the current resolved snapshot; retain survey and warning history."""
-    count = sum(con.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0]
-                for table in ('dwelling_resolved', 'dwelling_inventory_resolved', 'dwelling_rule_assignments'))
+    """Clear resolved and statistical outputs; retain survey and warning history."""
+    # Statistical tables are not linked to individual dwellings. Clear them
+    # explicitly, including pooled rows, before replacing any resolved inputs.
+    count = invalidate_statistical_results(con)
+    count += sum(con.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0]
+                 for table in ('dwelling_resolved', 'dwelling_inventory_resolved', 'dwelling_rule_assignments'))
     # Child inventory and assignment rows cascade from dwelling_resolved.
     con.execute('DELETE FROM dwelling_resolved')
     return count
@@ -157,7 +161,7 @@ def ingest_dwelling_resolution(con: sqlite3.Connection, workbook: WorkbookInput,
         source_id=workbook.source_id, data_source_type=SOURCE_TYPE,
         action='ingest', status='success',
         message=f'Replaced dwelling rules; {updated} shared definitions refreshed; '
-                f'{invalidated} derived dwelling rows invalidated.',
+                f'{invalidated} derived dwelling/statistical rows invalidated.',
         started_utc=started, finished_utc=utc_now_iso(),
         rows_inserted=inserted, rows_deleted=deleted + invalidated,
     ))
