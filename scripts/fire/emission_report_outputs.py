@@ -35,14 +35,16 @@ SCENARIO_NOTE = (
 )
 MODEL_NOTE = (
     "CO2 emissions = PMF-derived carbon stock × carbon-consumption fraction × "
-    "fraction of released carbon allocated to CO2 × 44/12. All inventory and "
+    "fraction of released carbon allocated to CO2 × 44/12. Char factor is "
+    "set to 1.0, so has no impact on current model. All inventory and "
     "emission statistics are per representative dwelling; only the optional "
     "event table scales results by the stated number of affected dwellings. "
     "CO is not estimated. Fossil and biogenic CO2 are reported separately; "
     "total CO2 is their physical mass sum, not CO2-equivalent."
 )
 PARAMETER_FIELDS = (
-    "scenario", "scenario_label", "combustion_completeness_factor",
+    "scenario", "scenario_label", 
+    "combustion_completeness_factor", "char_formation_factor",
     "CO2_emission_factor", "effective_CO2_carbon_fraction", "co2_kg_per_kgC",
     "CO_status", "uncertainty_type", "combustion_completeness_basis",
     "CO2_emission_factor_basis", "citation_key", "notes",
@@ -50,6 +52,7 @@ PARAMETER_FIELDS = (
 PARAMETER_LABELS = {
     "scenario": "Scenario code", "scenario_label": "Sensitivity scenario",
     "combustion_completeness_factor": "Carbon consumed / initial inventory carbon",
+    "char_formation_factor": "Char-formation factor (1 = neutral)",
     "CO2_emission_factor": "CO2-C / released carbon",
     "effective_CO2_carbon_fraction": "CO2-C / initial inventory carbon",
     "co2_kg_per_kgC": "CO2 per initial inventory carbon (kg CO2/kgC)",
@@ -318,8 +321,8 @@ def build_emission_report_tables(emission_result: dict, table_class: Callable) -
         stage="emissions", name="emissions_scenarios", worksheet_name="emissions_scenarios",
         title="CO2 sensitivity scenarios by settlement and inventory scope", output_type="emissions",
         rows=ordered_scopes, columns=[*scope_columns, *result_fields,
-                                     "combustion_completeness_factor", "CO2_emission_factor",
-                                     "co2_kg_per_kgC", "result_status"],
+                                     "combustion_completeness_factor", "char_formation_factor",
+                                     "CO2_emission_factor", "co2_kg_per_kgC", "result_status"],
         column_labels=scope_labels, filterable=True, applied_groupings=["settlement"],
         description=SCENARIO_NOTE, summary_lines=[TOTAL_NOTE],
         plot_settings=_scenario_plot(by_scope, labels),

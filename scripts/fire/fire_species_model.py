@@ -115,14 +115,18 @@ def _scale(value: float | None, factor: float | int, *, where: str) -> float | N
 def _convert_row(row: dict, scenario: EmissionScenario, *, item: bool,
                  affected_dwellings: int) -> dict:
     converted = dict(row)
-    effective_fraction = (scenario.combustion_completeness_factor
-                          * scenario.CO2_emission_factor)
+    effective_fraction = (
+            scenario.combustion_completeness_factor
+            * scenario.char_formation_factor
+            * scenario.CO2_emission_factor
+        )
     factor = effective_fraction * C_TO_CO2
     converted.update({
         "scenario": scenario.name,
         "scenario_label": scenario.label,
         "combustion_completeness_factor": scenario.combustion_completeness_factor,
         "CO2_emission_factor": scenario.CO2_emission_factor,
+        "char_formation_factor": scenario.char_formation_factor,
         "effective_CO2_carbon_fraction": effective_fraction,
         "co2_kg_per_kgC": factor,
         "CO_emission_factor": None,

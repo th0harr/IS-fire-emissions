@@ -46,7 +46,7 @@ from typing import Iterable
 from scripts.fire.emission_conversion_factors import C_TO_CO2
 
 
-PARAMETER_METHOD_VERSION = "is_whole_dwelling_scenarios_v1"
+PARAMETER_METHOD_VERSION = "is_whole_dwelling_scenarios_v2"
 BHASMA_DOI = "10.1021/acs.est.5c04682"
 HOLDER_DOI = "10.1093/pnasnexus/pgad186"
 BHASMA_CITATION_KEY = "RID2025"
@@ -116,6 +116,7 @@ class EmissionScenario:
     name: str
     label: str
     combustion_completeness_factor: float
+    char_formation_factor: float
     CO2_emission_factor: float
     notes: str | None = None
 
@@ -124,25 +125,41 @@ class EmissionScenario:
             value = getattr(self, field)
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"Scenario {field} must be a non-empty string.")
-        for field in ("combustion_completeness_factor", "CO2_emission_factor"):
+        for field in (
+            "combustion_completeness_factor",
+            "char_formation_factor",
+            "CO2_emission_factor",
+        ):
             object.__setattr__(self, field, _fraction(getattr(self, field), field))
         if self.notes is not None and not isinstance(self.notes, str):
             raise ValueError("Scenario notes must be text or None.")
 
 
-DEFAULT_SCENARIOS = (
+DEFAULT_SCENARIOS = (    
     EmissionScenario(
-        "lower", "Lower scenario", 0.4, 0.87,
-        "Lower sensitivity case; not a probable lower limit.",
+        name="lower",
+        label="Lower scenario",
+        combustion_completeness_factor=0.4,
+        char_formation_factor=1.0,
+        CO2_emission_factor=0.87,
+        notes="Lower sensitivity case; not a probable lower limit.",
     ),
     EmissionScenario(
-        "central", "Central scenario", 0.8, 0.95,
-        "Central illustrative case; not a measured mean IS fire.",
+        name="central",
+        label="Central scenario",
+        combustion_completeness_factor=0.8,
+        char_formation_factor=1.0,
+        CO2_emission_factor=0.95,
+        notes="Central illustrative case; not a measured mean IS fire.",
     ),
     EmissionScenario(
-        "upper", "Upper scenario", 1.0, 0.98,
-        "Upper sensitivity case; not the full-oxidation potential or a probable upper limit.",
-    ),
+        name="upper",
+        label="Upper scenario",
+        combustion_completeness_factor=1.0,
+        char_formation_factor=1.0,
+        CO2_emission_factor=0.98,
+        notes="Upper sensitivity case; not the full-oxidation potential or a probable upper limit",
+    ),    
 )
 
 
@@ -155,8 +172,12 @@ def get_emission_scenarios() -> tuple[EmissionScenario, ...]:
     scenarios = validate_scenarios(DEFAULT_SCENARIOS)
     if tuple(s.name for s in scenarios) != ("lower", "central", "upper"):
         raise ValueError("DEFAULT_SCENARIOS must contain lower, central, upper in that order.")
-    effective = [s.combustion_completeness_factor * s.CO2_emission_factor
-                 for s in scenarios]
+    effective = [
+                    s.combustion_completeness_factor
+                    * s.char_formation_factor
+                    * s.CO2_emission_factor
+                    for s in scenarios
+                ]
     if any(a > b for a, b in zip(effective, effective[1:])):
         raise ValueError("Default effective CO2 fractions must be ordered lower <= central <= upper.")
     return scenarios
@@ -248,11 +269,16 @@ def scenario_records(
             citation_keys.append(BHASMA_CITATION_KEY)
         if completeness_matches and scenario.name == "central":
             citation_keys.append(HOLDER_CITATION_KEY)
-        fraction = scenario.combustion_completeness_factor * scenario.CO2_emission_factor
+        fraction = (
+            scenario.combustion_completeness_factor
+            * scenario.char_formation_factor
+            * scenario.CO2_emission_factor
+        )
         records.append({
             "scenario": scenario.name,
             "scenario_label": scenario.label,
             "combustion_completeness_factor": scenario.combustion_completeness_factor,
+            "char_formation_factor": scenario.char_formation_factor,
             "CO2_emission_factor": scenario.CO2_emission_factor,
             "effective_CO2_carbon_fraction": fraction,
             "co2_kg_per_kgC": fraction * C_TO_CO2,
